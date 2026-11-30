@@ -45,18 +45,20 @@ except ImportError:                    # 沒裝 Pillow 時其他功能照常
     HAS_PILLOW = False
 
 # ---------- 設計規範（跟設計稿一致） ----------
-BG = "#EFE8DE"          # 奶茶米：毛玻璃後面的底色
-BG_TOP = "#F6F1EA"      # 背景漸層（上）
-BG_BOTTOM = "#E8DED1"   # 背景漸層（下）
+BG = "#E2D6C8"          # 暖米色：背景中段
+BG_TOP = "#E9DFD3"      # 背景漸層（上）
+BG_BOTTOM = "#DACDBD"   # 背景漸層（下）
 CARD = "#FFFFFF"        # 紙白
 LINE = "#E4DBCE"        # 暖灰線
 LINE_SOFT = "#EFE8DE"
 INK = "#2C2A25"         # 深炭灰
 BODY = "#47443D"
 MUTED = "#7A756B"       # 霧灰（對比度夠）
-OLIVE = "#73725A"       # 橄欖綠：主要按鈕、選中的標籤
-OLIVE_DARK = "#5C5B46"
-ON_OLIVE = "#F8F4EC"    # 橄欖綠上的字
+OLIVE = "#6F87A3"       # 霧藍：主要按鈕、選中的標籤（名稱沿用舊的，少改程式）
+OLIVE_DARK = "#5D7592"  # 霧藍（下緣）
+BLUE_TOP = "#8FA4BC"    # 霧藍（上緣）
+ON_OLIVE = "#FFFFFF"    # 藍色按鈕上的字
+COCOA = "#6E5440"       # 標題底線的可可色
 ACCENT = "#B85D43"      # 陶土紅：只用在「同感」「想去」
 EMPTY = "#EFE9DF"       # 沒照片時的底色
 AVATAR_COLORS = ["#EFE6DA", "#E4E8DD", "#F1E1D8", "#E9E3EC", "#E2E6EA"]
@@ -450,18 +452,14 @@ async def main(page: ft.Page, cloud=None):
 
     def pill(label: str, on_click, filled: bool = True, expand: bool = False, icon=None, accent: bool = False,
              trailing=None):
-        """主要按鈕＝橄欖綠漸層；次要按鈕＝毛玻璃。（accent 參數保留給舊程式，樣式已統一）"""
+        """主要按鈕＝霧藍光滑玻璃；次要按鈕＝透明光滑玻璃。（accent 參數保留給舊程式，樣式已統一）"""
         fg = ON_OLIVE if filled else INK
         row = [ft.Icon(icon, size=19, color=fg)] if icon else []
         row.append(sans(label, 15, fg, ft.FontWeight.W_500, spacing=1.2))
         if trailing:
             row.append(ft.Icon(trailing, size=18, color=fg))
-        return ft.Container(
-            height=52, border_radius=26, expand=expand, on_click=on_click, ink=True,
-            **(olive_fill() if filled else FROST_KW),
-            padding=pad(22, 0, 22, 0), alignment=ft.Alignment.CENTER,
-            content=ft.Row(row, spacing=10, tight=True, alignment=ft.MainAxisAlignment.CENTER),
-        )
+        return glossy(ft.Row(row, spacing=10, tight=True, alignment=ft.MainAxisAlignment.CENTER),
+                      height=52, radius=26, blue=filled, expand=expand, on_click=on_click, padding=pad(22, 0, 22, 0))
 
     def text_tab(label: str, selected: bool, on_click):
         return ft.Container(
@@ -474,38 +472,90 @@ async def main(page: ft.Page, cloud=None):
         fg = ON_OLIVE if selected else INK
         row = [ft.Icon(icon, size=17, color=fg)] if (icon and selected) else []
         row.append(sans(label, 13.5, fg, spacing=1.0))
-        return ft.Container(
-            height=40, border_radius=20, padding=pad(16, 0, 16, 0), alignment=ft.Alignment.CENTER,
-            on_click=on_click,
-            **({"gradient": olive_fill()["gradient"]} if selected else GLASS_FLAT),
-            content=ft.Row(row, spacing=6, tight=True, alignment=ft.MainAxisAlignment.CENTER),
-        )
+        return glossy(ft.Row(row, spacing=6, tight=True, alignment=ft.MainAxisAlignment.CENTER),
+                      height=40, radius=20, blue=selected, on_click=on_click, padding=pad(16, 0, 16, 0),
+                      shadow=False)
 
     def section_label(en: str, zh: str):
         return caps(f"{en} · {zh}")
 
     # ---------- 毛玻璃風格 ----------
-    # 一般卡片：乾淨的半透明白，不模糊，只有很淡的陰影
-    CARD_KW = {"bgcolor": ft.Colors.with_opacity(0.72, "#FFFFFF"),
-               "border": border_all(1, ft.Colors.with_opacity(0.9, "#FFFFFF")),
-               "shadow": ft.BoxShadow(blur_radius=18, spread_radius=-6,
-                                      color=ft.Colors.with_opacity(0.08, "#6B5A45"), offset=ft.Offset(0, 6))}
-    # 小標籤：同樣的白，不加陰影（橫向捲動列會把陰影切成一塊色帶）
-    GLASS_FLAT = {"bgcolor": CARD_KW["bgcolor"], "border": CARD_KW["border"]}
-    # 真正的毛玻璃：只用在大按鈕、主卡片和底部導覽列，會把後面的色光模糊掉
-    FROST_KW = {"blur": ft.Blur(26, 26),
-                "gradient": ft.LinearGradient(begin=ft.Alignment(0, -1), end=ft.Alignment(0, 1),
-                                              colors=[ft.Colors.with_opacity(0.55, "#FFFFFF"),
-                                                      ft.Colors.with_opacity(0.28, "#FFFFFF")]),
-                "border": border_all(1.2, ft.Colors.with_opacity(0.85, "#FFFFFF")),
-                "shadow": ft.BoxShadow(blur_radius=30, spread_radius=-8,
-                                       color=ft.Colors.with_opacity(0.16, "#6B5A45"), offset=ft.Offset(0, 12))}
+    WHITE = "#FFFFFF"
+
+    def white(alpha: float) -> str:
+        return ft.Colors.with_opacity(alpha, WHITE)
+
+    # 一般卡片（排行榜、列表…）：半透明的玻璃，白色亮邊
+    CARD_KW = {"gradient": ft.LinearGradient(begin=ft.Alignment(0, -1), end=ft.Alignment(0, 1),
+                                             colors=[white(0.36), ft.Colors.with_opacity(0.24, "#ECE4DC")]),
+               "border": border_all(1.5, white(0.85)),
+               "shadow": ft.BoxShadow(blur_radius=28, spread_radius=-12,
+                                      color=ft.Colors.with_opacity(0.35, "#6E5A46"), offset=ft.Offset(0, 14))}
+    # 小標籤：同樣的玻璃，不加陰影（橫向捲動列會把陰影切成一塊色帶）
+    GLASS_FLAT = {"gradient": ft.LinearGradient(begin=ft.Alignment(0, -1), end=ft.Alignment(0, 1),
+                                                colors=[white(0.55), ft.Colors.with_opacity(0.28, "#F0E8E0")]),
+                  "border": border_all(1.5, white(0.85))}
+
+    def shine(height: float, alpha: float = 0.62):
+        """按鈕上半部的一大片光滑反光（像玻璃膠囊）。"""
+        return ft.Container(left=10, right=10, top=2, height=height * 0.46, border_radius=height,
+                            gradient=ft.LinearGradient(begin=ft.Alignment(0, -1), end=ft.Alignment(0, 1),
+                                                       colors=[white(alpha), white(0.06)]))
+
+    def glossy(content, height: float, radius: float, blue: bool, expand=False, on_click=None, padding=None,
+               shadow: bool = True):
+        """光滑玻璃按鈕：blue=True 是霧藍色，False 是透明玻璃。"""
+        if blue:
+            face = ft.LinearGradient(begin=ft.Alignment(0, -1), end=ft.Alignment(0, 1),
+                                     colors=[BLUE_TOP, OLIVE, OLIVE_DARK], stops=[0, 0.5, 1])
+            border, glow = border_all(1.5, white(0.75)), [
+                ft.BoxShadow(blur_radius=22, spread_radius=-8, color=ft.Colors.with_opacity(0.55, "#3C506E"),
+                             offset=ft.Offset(0, 10)),
+                ft.BoxShadow(blur_radius=4, color=ft.Colors.with_opacity(0.2, "#3C506E"), offset=ft.Offset(0, 2))]
+        else:
+            face = ft.LinearGradient(begin=ft.Alignment(0, -1), end=ft.Alignment(0, 1),
+                                     colors=[white(0.5), ft.Colors.with_opacity(0.25, "#F0E8E0")])
+            border, glow = border_all(1.5, white(0.85)), ft.BoxShadow(
+                blur_radius=22, spread_radius=-10, color=ft.Colors.with_opacity(0.35, "#6E5A46"), offset=ft.Offset(0, 10))
+        return ft.Container(
+            height=height, border_radius=radius, expand=expand, on_click=on_click, ink=on_click is not None,
+            gradient=face, border=border, shadow=glow if shadow else None, clip_behavior=ft.ClipBehavior.ANTI_ALIAS,
+            content=ft.Stack([shine(height, 0.62 if blue else 0.75),
+                              ft.Container(padding=padding, alignment=ft.Alignment.CENTER, content=content,
+                                           height=height - 3)]),
+        )
+
+    def light_beam(left, top, width, height, alpha=0.5, angle=0.6):
+        """一道斜斜的光（邊緣淡出）。"""
+        return ft.Container(left=left, top=top, width=width, height=height, rotate=ft.Rotate(angle),
+                            gradient=ft.LinearGradient(begin=ft.Alignment(-1, 0), end=ft.Alignment(1, 0),
+                                                       colors=[white(0), white(alpha), white(0)]))
+
+    def glass_panel(content, radius: float, padding=None, beams: bool = False, cw: float = 360):
+        """大片玻璃（主卡片、導覽列）：外圈亮邊＋偏灰的透明面＋可選的斜光。"""
+        layers = []
+        if beams:
+            layers += [light_beam(cw * 0.55, -cw * 0.25, cw * 0.32, cw * 1.1, 0.55, 0.6),
+                       light_beam(cw * 0.35, -cw * 0.2, cw * 0.1, cw * 1.1, 0.4, 0.6)]
+        layers.append(ft.Container(padding=padding, content=content))
+        return ft.Container(
+            padding=2, border_radius=radius,
+            gradient=ft.LinearGradient(begin=ft.Alignment(-1, -1), end=ft.Alignment(1, 1), stops=[0, 0.35, 0.7, 1],
+                                       colors=[WHITE, white(0.4), ft.Colors.with_opacity(0.7, "#CDD6DE"), WHITE]),
+            shadow=ft.BoxShadow(blur_radius=46, spread_radius=-18, color=ft.Colors.with_opacity(0.45, "#50555F"),
+                                offset=ft.Offset(0, 26)),
+            content=ft.Container(
+                border_radius=radius - 2, clip_behavior=ft.ClipBehavior.ANTI_ALIAS,
+                gradient=ft.LinearGradient(begin=ft.Alignment(-0.5, -1), end=ft.Alignment(0.5, 1), stops=[0, 0.5, 1],
+                                           colors=[white(0.45), ft.Colors.with_opacity(0.28, "#E2E2E4"),
+                                                   ft.Colors.with_opacity(0.40, "#D0D4DA")]),
+                content=ft.Stack(layers)),
+        )
 
     def olive_fill() -> dict:
-        return {"gradient": ft.LinearGradient(begin=ft.Alignment(-1, -1), end=ft.Alignment(1, 1),
-                                              colors=[OLIVE, OLIVE_DARK]),
-                "shadow": ft.BoxShadow(blur_radius=18, spread_radius=-4,
-                                       color=ft.Colors.with_opacity(0.35, OLIVE_DARK), offset=ft.Offset(0, 8))}
+        """（舊名稱）霧藍按鈕底色。"""
+        return {"gradient": ft.LinearGradient(begin=ft.Alignment(0, -1), end=ft.Alignment(0, 1),
+                                              colors=[BLUE_TOP, OLIVE, OLIVE_DARK], stops=[0, 0.5, 1])}
 
     def thumb(rid: str, name: str, size: int = 64):
         """店家小圖：自己拍過的照片 → 同學分享的照片 → 店名第一個字。"""
@@ -1247,9 +1297,8 @@ async def main(page: ft.Page, cloud=None):
             state["step"] = 2
             open_overlay("quiz")
 
-        hero = ft.Container(
-            **FROST_KW, border_radius=30, padding=24,
-            content=ft.Column(spacing=8, controls=[
+        hero = glass_panel(
+            ft.Column(spacing=8, controls=[
                 caps("QUICK PICK · 30 秒決定"),
                 serif("下一餐，交給我們挑。", 26, weight=ft.FontWeight.W_600),
                 sans(f"從「{b.name}」出發。回答 4 個小問題，只推薦現在有開、走得到的店。", 14, BODY, height=1.7),
@@ -1260,12 +1309,12 @@ async def main(page: ft.Page, cloud=None):
                                                              filled=False, expand=True, icon=ft.Icons.CASINO_OUTLINED))],
                        spacing=12),
             ]),
-        )
+            radius=30, padding=24, beams=True, cw=cw)
         controls = [
             ft.Row(alignment=ft.MainAxisAlignment.SPACE_BETWEEN, vertical_alignment=ft.CrossAxisAlignment.END,
                    controls=[ft.Column([caps("EXPLORE · NTU"),
                                         serif("探索", 38, weight=ft.FontWeight.W_600, height=1.2),
-                                        ft.Container(width=64, height=1.5, bgcolor=OLIVE)], spacing=6),
+                                        ft.Container(width=62, height=2.5, border_radius=2, bgcolor=COCOA)], spacing=6),
                              ft.Container(padding=pad(0, 0, 0, 22), content=caps(f"現在營業 {len(open_now)} 家", 12))]),
             ft.Column(spacing=12, controls=[
                 section_label("FROM", "你在哪"),
@@ -2691,10 +2740,8 @@ async def main(page: ft.Page, cloud=None):
         )
 
     def glass(content, height=64, padding=None):
-        return ft.Container(
-            height=height, border_radius=height / 2, **FROST_KW, padding=padding,
-            content=content,
-        )
+        return ft.Container(height=height, content=glass_panel(
+            ft.Container(height=height - 4, content=content), radius=height / 2, padding=padding))
 
     body_list = ft.ListView(spacing=0, padding=pad(0, 0, 0, 130))
     current_key = {"value": None}
@@ -2708,17 +2755,31 @@ async def main(page: ft.Page, cloud=None):
         return ("tab", state["tab"])
 
     def backdrop(cw: int):
-        """背景：乾淨的奶茶色，加三團很柔的色光（邊緣完全淡出，沒有線條）。
-        毛玻璃要「後面有東西」才看得出來，這些色光就是給它模糊用的。"""
-        def glow(color: str, size: float, **pos):
-            return ft.Container(**pos, width=size, height=size, border_radius=size / 2,
-                                gradient=ft.RadialGradient(colors=[ft.Colors.with_opacity(0.55, color),
-                                                                   ft.Colors.with_opacity(0.0, color)]))
+        """背景：暖米色漸層，右上角有光源，幾道斜射光束穿過畫面，前面是一大片玻璃面板。"""
+        h = getattr(page, "height", None) or 844
         return [
-            ft.Container(left=0, top=0, right=0, bottom=0, bgcolor=BG),
-            glow("#E8BF98", cw * 1.0, right=-cw * 0.35, top=cw * 0.25),      # 杏桃色：在主卡片後面
-            glow("#AEB58E", cw * 0.9, left=-cw * 0.4, top=cw * 0.75),       # 鼠尾草綠
-            glow("#E2C4B6", cw * 0.9, right=-cw * 0.3, bottom=-cw * 0.2),   # 玫瑰奶茶：在導覽列後面
+            ft.Container(left=0, top=0, right=0, bottom=0, gradient=ft.LinearGradient(
+                begin=ft.Alignment(-0.3, -1), end=ft.Alignment(0.3, 1), colors=[BG_TOP, BG, BG_BOTTOM])),
+            ft.Container(right=-cw * 0.15, top=-cw * 0.15, width=cw * 0.65, height=cw * 0.65, border_radius=cw,
+                         gradient=ft.RadialGradient(colors=[ft.Colors.with_opacity(0.95, "#FFFAF0"),
+                                                            ft.Colors.with_opacity(0.0, "#FFF4E4")])),
+            light_beam(-cw * 0.2, h * 0.12, cw * 1.4, 110, 0.65, -0.66),
+            light_beam(-cw * 0.2, h * 0.33, cw * 1.4, 40, 0.45, -0.66),
+            light_beam(-cw * 0.2, h * 0.52, cw * 1.4, 170, 0.55, -0.66),
+            light_beam(-cw * 0.2, h * 0.80, cw * 1.4, 70, 0.35, -0.66),
+            ft.Container(left=10, right=8, top=10, bottom=10, border_radius=44, padding=2,
+                         gradient=ft.LinearGradient(begin=ft.Alignment(-1, -1), end=ft.Alignment(1, 1),
+                                                    stops=[0, 0.3, 0.6, 1],
+                                                    colors=[ft.Colors.with_opacity(0.95, "#FFFFFF"),
+                                                            ft.Colors.with_opacity(0.35, "#FFFFFF"),
+                                                            ft.Colors.with_opacity(0.15, "#FFFFFF"),
+                                                            ft.Colors.with_opacity(0.8, "#FFFFFF")]),
+                         shadow=ft.BoxShadow(blur_radius=60, spread_radius=-20,
+                                             color=ft.Colors.with_opacity(0.30, "#6E5A46"), offset=ft.Offset(0, 30)),
+                         content=ft.Container(border_radius=42, gradient=ft.LinearGradient(
+                             begin=ft.Alignment(-0.3, -1), end=ft.Alignment(0.3, 1), stops=[0, 0.5, 1],
+                             colors=[ft.Colors.with_opacity(0.20, "#FFFFFF"), ft.Colors.with_opacity(0.04, "#FFFFFF"),
+                                     ft.Colors.with_opacity(0.10, "#FFFFFF")]))),
         ]
 
     def render(keep_scroll: bool = False):
@@ -2755,12 +2816,19 @@ async def main(page: ft.Page, cloud=None):
                                        content=glass(ft.Row([nav_item(i) for i in NAV], spacing=0))))
             layers.append(ft.Container(
                 left=(cw - 64) / 2, bottom=22 + 22, width=64, height=64, border_radius=32,
-                gradient=ft.LinearGradient(begin=ft.Alignment(-1, -1), end=ft.Alignment(1, 1), colors=[OLIVE, OLIVE_DARK]),
-                border=border_all(4, ft.Colors.with_opacity(0.85, "#FFFFFF")),
-                shadow=ft.BoxShadow(blur_radius=22, color=ft.Colors.with_opacity(0.30, OLIVE_DARK), offset=ft.Offset(0, 8)),
-                alignment=ft.Alignment.CENTER, tooltip="記錄這一餐", ink=True,
+                gradient=ft.RadialGradient(center=ft.Alignment(-0.2, -0.45), radius=0.85, stops=[0, 0.3, 0.7, 1],
+                                           colors=["#F4F6F8", "#B8C4D0", "#7D8EA2", "#66778C"]),
+                border=border_all(2.5, ft.Colors.with_opacity(0.95, "#FFFFFF")),
+                shadow=ft.BoxShadow(blur_radius=24, spread_radius=-6, color=ft.Colors.with_opacity(0.45, "#3C465A"),
+                                    offset=ft.Offset(0, 12)),
+                clip_behavior=ft.ClipBehavior.ANTI_ALIAS, tooltip="記錄這一餐", ink=True,
                 on_click=lambda e: open_overlay("record"),
-                content=ft.Icon(ft.Icons.ADD, size=28, color=ON_OLIVE),
+                content=ft.Stack([ft.Container(left=9, right=9, top=4, height=26, border_radius=20,
+                                               gradient=ft.LinearGradient(begin=ft.Alignment(0, -1), end=ft.Alignment(0, 1),
+                                                                          colors=[ft.Colors.with_opacity(0.75, "#FFFFFF"),
+                                                                                  ft.Colors.with_opacity(0.0, "#FFFFFF")])),
+                                  ft.Container(left=0, right=0, top=0, bottom=0, alignment=ft.Alignment.CENTER,
+                                               content=ft.Icon(ft.Icons.ADD, size=34, color=ON_OLIVE))]),
             ))
         frame.content = ft.Stack(layers)
         page.update()
