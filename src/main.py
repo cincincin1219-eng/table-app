@@ -45,18 +45,13 @@ except ImportError:                    # 沒裝 Pillow 時其他功能照常
     HAS_PILLOW = False
 
 # ---------- 設計規範（跟設計稿一致） ----------
-BG = "#EFE8DE"          # 奶茶米：毛玻璃後面的底色
-BG_TOP = "#F6F1EA"      # 背景漸層（上）
-BG_BOTTOM = "#E8DED1"   # 背景漸層（下）
+BG = "#F8F6F1"          # 亞麻白
 CARD = "#FFFFFF"        # 紙白
-LINE = "#E4DBCE"        # 暖灰線
-LINE_SOFT = "#EFE8DE"
-INK = "#2C2A25"         # 深炭灰
-BODY = "#47443D"
-MUTED = "#7A756B"       # 霧灰（對比度夠）
-OLIVE = "#73725A"       # 橄欖綠：主要按鈕、選中的標籤
-OLIVE_DARK = "#5C5B46"
-ON_OLIVE = "#F8F4EC"    # 橄欖綠上的字
+LINE = "#EAE6DF"        # 暖灰線
+LINE_SOFT = "#F1EEE8"
+INK = "#1C1B18"         # 深炭灰
+BODY = "#3A3833"
+MUTED = "#6E6B64"       # 霧灰（比 #78756E 深一點，對比度才夠）
 ACCENT = "#B85D43"      # 陶土紅：只用在「同感」「想去」
 EMPTY = "#EFE9DF"       # 沒照片時的底色
 AVATAR_COLORS = ["#EFE6DA", "#E4E8DD", "#F1E1D8", "#E9E3EC", "#E2E6EA"]
@@ -433,34 +428,30 @@ async def main(page: ft.Page, cloud=None):
 
     def link_button(label: str, url: str, filled: bool = True, expand: bool = False, icon=None, height: int = 48):
         """打開外部連結（導航、地圖）的按鈕。用按鈕內建的 url，瀏覽器才不會當成彈出視窗擋掉。"""
-        fg = ON_OLIVE if filled else INK
+        fg = CARD if filled else INK
         row = [ft.Icon(icon, size=18, color=fg)] if icon else []
         row.append(sans(label, 14 if height >= 44 else 13, fg, ft.FontWeight.W_500, spacing=0.6))
         return ft.Button(
             content=ft.Row(row, spacing=6, tight=True, alignment=ft.MainAxisAlignment.CENTER),
-            url=url, expand=expand, height=height, color=fg,
-            bgcolor=OLIVE if filled else ft.Colors.with_opacity(0.55, "#FFFFFF"),
+            url=url, expand=expand, height=height, bgcolor=INK if filled else CARD, color=fg,
             style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=height / 2), elevation=0,
-                                 side=None if filled else ft.BorderSide(1, ft.Colors.with_opacity(0.9, "#FFFFFF"))),
+                                 side=None if filled else ft.BorderSide(1, LINE)),
         )
 
     def avatar(initial: str, size: int = 28, bg: str | None = None):
         return ft.Container(width=size, height=size, border_radius=size / 2, bgcolor=bg or color_for(initial),
                             alignment=ft.Alignment.CENTER, content=serif(initial, size * 0.46, height=1.0))
 
-    def pill(label: str, on_click, filled: bool = True, expand: bool = False, icon=None, accent: bool = False,
-             trailing=None):
-        """主要按鈕＝橄欖綠漸層；次要按鈕＝毛玻璃。（accent 參數保留給舊程式，樣式已統一）"""
-        fg = ON_OLIVE if filled else INK
-        row = [ft.Icon(icon, size=19, color=fg)] if icon else []
-        row.append(sans(label, 15, fg, ft.FontWeight.W_500, spacing=1.2))
-        if trailing:
-            row.append(ft.Icon(trailing, size=18, color=fg))
+    def pill(label: str, on_click, filled: bool = True, expand: bool = False, icon=None, accent: bool = False):
+        fg = CARD if filled else (ACCENT if accent else INK)
+        bg = (ACCENT if accent else INK) if filled else None
+        row = [ft.Icon(icon, size=18, color=fg)] if icon else []
+        row.append(sans(label, 14, fg, ft.FontWeight.W_500, spacing=0.6))
         return ft.Container(
-            height=52, border_radius=26, expand=expand, on_click=on_click, ink=True,
-            **(olive_fill() if filled else FROST_KW),
-            padding=pad(22, 0, 22, 0), alignment=ft.Alignment.CENTER,
-            content=ft.Row(row, spacing=10, tight=True, alignment=ft.MainAxisAlignment.CENTER),
+            height=48, border_radius=24, bgcolor=bg, expand=expand, on_click=on_click, ink=True,
+            border=None if filled else hairline(ACCENT if accent else LINE),
+            padding=pad(20, 0, 20, 0), alignment=ft.Alignment.CENTER,
+            content=ft.Row(row, spacing=8, tight=True, alignment=ft.MainAxisAlignment.CENTER),
         )
 
     def text_tab(label: str, selected: bool, on_click):
@@ -470,64 +461,15 @@ async def main(page: ft.Page, cloud=None):
             content=sans(label, 14, INK if selected else MUTED, ft.FontWeight.W_500 if selected else None),
         )
 
-    def chip(label: str, selected: bool, on_click, icon=None):
-        fg = ON_OLIVE if selected else INK
-        row = [ft.Icon(icon, size=17, color=fg)] if (icon and selected) else []
-        row.append(sans(label, 13.5, fg, spacing=1.0))
+    def chip(label: str, selected: bool, on_click):
         return ft.Container(
-            height=40, border_radius=20, padding=pad(16, 0, 16, 0), alignment=ft.Alignment.CENTER,
-            on_click=on_click,
-            **({"gradient": olive_fill()["gradient"]} if selected else GLASS_FLAT),
-            content=ft.Row(row, spacing=6, tight=True, alignment=ft.MainAxisAlignment.CENTER),
+            height=36, border_radius=18, padding=pad(14, 0, 14, 0), alignment=ft.Alignment.CENTER,
+            bgcolor=INK if selected else CARD, border=hairline(INK if selected else LINE),
+            on_click=on_click, content=sans(label, 13, CARD if selected else INK),
         )
 
     def section_label(en: str, zh: str):
         return caps(f"{en} · {zh}")
-
-    # ---------- 毛玻璃風格 ----------
-    # 一般卡片：乾淨的半透明白，不模糊，只有很淡的陰影
-    CARD_KW = {"bgcolor": ft.Colors.with_opacity(0.72, "#FFFFFF"),
-               "border": border_all(1, ft.Colors.with_opacity(0.9, "#FFFFFF")),
-               "shadow": ft.BoxShadow(blur_radius=18, spread_radius=-6,
-                                      color=ft.Colors.with_opacity(0.08, "#6B5A45"), offset=ft.Offset(0, 6))}
-    # 小標籤：同樣的白，不加陰影（橫向捲動列會把陰影切成一塊色帶）
-    GLASS_FLAT = {"bgcolor": CARD_KW["bgcolor"], "border": CARD_KW["border"]}
-    # 真正的毛玻璃：只用在大按鈕、主卡片和底部導覽列，會把後面的色光模糊掉
-    FROST_KW = {"blur": ft.Blur(26, 26),
-                "gradient": ft.LinearGradient(begin=ft.Alignment(0, -1), end=ft.Alignment(0, 1),
-                                              colors=[ft.Colors.with_opacity(0.55, "#FFFFFF"),
-                                                      ft.Colors.with_opacity(0.28, "#FFFFFF")]),
-                "border": border_all(1.2, ft.Colors.with_opacity(0.85, "#FFFFFF")),
-                "shadow": ft.BoxShadow(blur_radius=30, spread_radius=-8,
-                                       color=ft.Colors.with_opacity(0.16, "#6B5A45"), offset=ft.Offset(0, 12))}
-
-    def olive_fill() -> dict:
-        return {"gradient": ft.LinearGradient(begin=ft.Alignment(-1, -1), end=ft.Alignment(1, 1),
-                                              colors=[OLIVE, OLIVE_DARK]),
-                "shadow": ft.BoxShadow(blur_radius=18, spread_radius=-4,
-                                       color=ft.Colors.with_opacity(0.35, OLIVE_DARK), offset=ft.Offset(0, 8))}
-
-    def thumb(rid: str, name: str, size: int = 64):
-        """店家小圖：自己拍過的照片 → 同學分享的照片 → 店名第一個字。"""
-        src = None
-        for e in journal.sort_newest_first(store.entries):
-            if e.restaurant_id == rid and store.photos.get(e.id) is not None:
-                src = store.photos[e.id]
-                break
-        if src is None:
-            for a in state["feed"] or []:
-                if a.get("restaurant_id") == rid and a.get("photo_path"):
-                    src = cloud.public_url(a["photo_path"])
-                    break
-        frame_kw = {"width": size, "height": size, "border_radius": 16,
-                    "border": border_all(2, ft.Colors.with_opacity(0.9, "#FFFFFF"))}
-        if src is not None:
-            return ft.Container(**frame_kw, clip_behavior=ft.ClipBehavior.ANTI_ALIAS,
-                                content=ft.Image(src=src, width=size, height=size, fit=ft.BoxFit.COVER))
-        return ft.Container(**frame_kw, alignment=ft.Alignment.CENTER,
-                            gradient=ft.LinearGradient(begin=ft.Alignment(-1, -1), end=ft.Alignment(1, 1),
-                                                       colors=["#F3E9DC", "#E2D3BF"]),
-                            content=serif((name or "席")[:1], size * 0.38, OLIVE_DARK, height=1.0))
 
     def photo_box(src, width: float, ratio: float = 1.25, radius: int = 16, initial: str = "", small=False):
         """4:5 照片；沒有照片時用暖色底＋店名第一個字。"""
@@ -716,7 +658,7 @@ async def main(page: ft.Page, cloud=None):
                            vertical_alignment=ft.CrossAxisAlignment.CENTER),
         )
         return ft.Container(
-            **CARD_KW, border_radius=22, padding=pad(14, 14, 14, 4),
+            bgcolor=CARD, border=hairline(), border_radius=22, padding=pad(14, 14, 14, 4),
             content=ft.Column([author_row, body, action_row], spacing=14),
         )
 
@@ -764,7 +706,7 @@ async def main(page: ft.Page, cloud=None):
             cards = [feed_card(p, cw) for p in posts]
             if not store.entries:
                 cards.insert(0, ft.Container(
-                    **CARD_KW, border_radius=22, padding=22,
+                    bgcolor=CARD, border=hairline(), border_radius=22, padding=22,
                     on_click=lambda e: open_overlay("record"),
                     content=ft.Column(spacing=8, controls=[
                         caps("YOUR FIRST TABLE"),
@@ -782,7 +724,7 @@ async def main(page: ft.Page, cloud=None):
             cards.append(sans("載入中…", 13, MUTED))
         elif not state["feed"]:
             cards.append(ft.Container(
-                **CARD_KW, border_radius=22, padding=22,
+                bgcolor=CARD, border=hairline(), border_radius=22, padding=22,
                 content=ft.Column(spacing=8, controls=[
                     serif("校園動態還很安靜", 20),
                     sans("當第一個分享的人吧：按下方的＋記一餐，或到探索幫愛店助力。", 14, BODY, height=1.7)]),
@@ -958,7 +900,7 @@ async def main(page: ft.Page, cloud=None):
 
     def place_card(r: Restaurant, info: str):
         return ft.Container(
-            **CARD_KW, border_radius=20, padding=18,
+            bgcolor=CARD, border=hairline(), border_radius=20, padding=18,
             content=ft.Column(spacing=14, controls=[
                 ft.Row(vertical_alignment=ft.CrossAxisAlignment.START, controls=[
                     ft.Column([serif(r.name, 17), sans(info, 12, MUTED, height=1.6)], spacing=4, expand=True),
@@ -1202,10 +1144,9 @@ async def main(page: ft.Page, cloud=None):
         status, is_open = restaurant_status(r, now)
         price = f" · {price_text(r)}" if r.price > 0 else ""
         return ft.Container(
-            **CARD_KW, border_radius=26, padding=pad(12, 12, 6, 12),
+            bgcolor=CARD, border=hairline(), border_radius=18, padding=pad(16, 12, 6, 12),
             on_click=lambda e: open_overlay("place", restaurant=r),
-            content=ft.Row(vertical_alignment=ft.CrossAxisAlignment.CENTER, spacing=14, controls=[
-                thumb(r.id, r.name, 56),
+            content=ft.Row(vertical_alignment=ft.CrossAxisAlignment.CENTER, controls=[
                 ft.Column(spacing=4, expand=True, controls=[
                     serif(r.name, 18, max_lines=1, height=1.3),
                     sans(f"{r.area} · 走 {walk} 分 · {status}{price}", 12, MUTED if is_open else "#9C978E",
@@ -1248,38 +1189,33 @@ async def main(page: ft.Page, cloud=None):
             open_overlay("quiz")
 
         hero = ft.Container(
-            **FROST_KW, border_radius=30, padding=24,
+            bgcolor=CARD, border=hairline(), border_radius=22, padding=22,
             content=ft.Column(spacing=8, controls=[
                 caps("QUICK PICK · 30 秒決定"),
-                serif("下一餐，交給我們挑。", 26, weight=ft.FontWeight.W_600),
+                serif("下一餐，交給我們挑。", 24),
                 sans(f"從「{b.name}」出發。回答 4 個小問題，只推薦現在有開、走得到的店。", 14, BODY, height=1.7),
                 ft.Container(height=6),
-                ft.Row([ft.Container(expand=3, content=pill("開始", start_quiz, expand=True,
-                                                             trailing=ft.Icons.CHEVRON_RIGHT)),
-                        ft.Container(expand=2, content=pill("驚喜一下", lambda e: open_surprise(default_query()),
-                                                             filled=False, expand=True, icon=ft.Icons.CASINO_OUTLINED))],
-                       spacing=12),
+                ft.Row([pill("開始", start_quiz, expand=True),
+                        pill("驚喜一下", lambda e: open_surprise(default_query()), filled=False, accent=True,
+                             icon=ft.Icons.CASINO_OUTLINED)], spacing=10),
             ]),
         )
         controls = [
             ft.Row(alignment=ft.MainAxisAlignment.SPACE_BETWEEN, vertical_alignment=ft.CrossAxisAlignment.END,
-                   controls=[ft.Column([caps("EXPLORE · NTU"),
-                                        serif("探索", 38, weight=ft.FontWeight.W_600, height=1.2),
-                                        ft.Container(width=64, height=1.5, bgcolor=OLIVE)], spacing=6),
-                             ft.Container(padding=pad(0, 0, 0, 22), content=caps(f"現在營業 {len(open_now)} 家", 12))]),
-            ft.Column(spacing=12, controls=[
+                   controls=[ft.Column([caps("EXPLORE · NTU"), serif("探索", 30, weight=ft.FontWeight.W_600, height=1.2)],
+                                       spacing=4),
+                             caps(f"現在營業 {len(open_now)} 家")]),
+            ft.Column(spacing=10, controls=[
                 section_label("FROM", "你在哪"),
-                ft.Row(scroll=ft.ScrollMode.AUTO, spacing=10,
-                       controls=[chip(x.name, x.id == state["origin"], set_origin(x.id),
-                                      icon=ft.Icons.MENU_BOOK_OUTLINED if x.id == "lib" else ft.Icons.PLACE_OUTLINED)
-                                 for x in buildings]),
+                ft.Row(scroll=ft.ScrollMode.AUTO, spacing=8,
+                       controls=[chip(x.name, x.id == state["origin"], set_origin(x.id)) for x in buildings]),
             ]),
             hero,
-            ft.Column(leaderboard_section(), spacing=12),
+            ft.Column(leaderboard_section(), spacing=8),
             ft.Column(spacing=12, controls=[
                 ft.Row(alignment=ft.MainAxisAlignment.SPACE_BETWEEN, controls=[
                     section_label("OPEN NOW", "附近現在有開"), caps(f"{len(pool)} 家")]),
-                ft.Row(scroll=ft.ScrollMode.AUTO, spacing=10,
+                ft.Row(scroll=ft.ScrollMode.AUTO, spacing=8,
                        controls=[chip(a, a == state["area"], set_area(a)) for a in areas]),
             ]),
             *([explore_row(r, now) for r in shown] or [
@@ -1288,7 +1224,7 @@ async def main(page: ft.Page, cloud=None):
         if len(pool) > len(shown):
             controls.append(ft.Row([pill(f"再看 {min(20, len(pool) - len(shown))} 家", more, filled=False, expand=True)]))
         controls.append(sans("餐廳資料 © OpenStreetMap contributors · 營業時間僅供參考", 11, MUTED, center=True))
-        return [ft.Container(padding=pad(PAD, 28, PAD, 0), content=ft.Column(controls, spacing=22))]
+        return [ft.Container(padding=pad(PAD, 20, PAD, 0), content=ft.Column(controls, spacing=18))]
 
     # ---------- 店家頁（從探索、想去點進來） ----------
     def place_screen(cw: int):
@@ -1449,7 +1385,7 @@ async def main(page: ft.Page, cloud=None):
             open_overlay("record", restaurant=r, walk=rec.walk_minutes, surprise=from_surprise)
 
         return ft.Container(
-            **CARD_KW, border_radius=22, padding=20,
+            bgcolor=CARD, border=hairline(), border_radius=22, padding=20,
             content=ft.Column(spacing=10, controls=[
                 ft.Row([caps("SURPRISE" if from_surprise else f"0{no}"), ft.Container(expand=True),
                         caps(price_text(r))]),
@@ -1539,7 +1475,7 @@ async def main(page: ft.Page, cloud=None):
                     open_overlay("record", name=w["name"])
 
             return ft.Container(
-                **CARD_KW, border_radius=20, padding=pad(18, 16, 8, 12),
+                bgcolor=CARD, border=hairline(), border_radius=20, padding=pad(18, 16, 8, 12),
                 on_click=(lambda e: open_overlay("place", restaurant=r)) if r else None,
                 content=ft.Column(spacing=6, controls=[
                     ft.Row(vertical_alignment=ft.CrossAxisAlignment.START, controls=[
@@ -1587,7 +1523,7 @@ async def main(page: ft.Page, cloud=None):
             controls += [wish_card(w) for w in store.wish]
         else:
             controls.append(ft.Container(
-                **CARD_KW, border_radius=22, padding=24,
+                bgcolor=CARD, border=hairline(), border_radius=22, padding=24,
                 content=ft.Column(spacing=8, controls=[
                     serif("還沒有想去的店", 20),
                     sans("在動態或探索按書籤，店就會收在這裡。選不出來的時候，可以從清單抽一家。", 14, BODY, height=1.7),
@@ -1668,7 +1604,7 @@ async def main(page: ft.Page, cloud=None):
     def journal_grid(cw: int, entries):
         if not entries:
             return [ft.Container(
-                **CARD_KW, border_radius=22, padding=24,
+                bgcolor=CARD, border=hairline(), border_radius=22, padding=24,
                 content=ft.Column(spacing=8, controls=[
                     serif("食譜誌還是空白的", 20),
                     sans("按下方的＋記錄這一餐，或在探索選一家「就吃這家」。", 14, BODY, height=1.7),
@@ -1818,14 +1754,14 @@ async def main(page: ft.Page, cloud=None):
     def login_card(title: str, body: str):
         if not cloud.enabled:
             return ft.Container(
-                **CARD_KW, border_radius=22, padding=22,
+                bgcolor=CARD, border=hairline(), border_radius=22, padding=22,
                 content=ft.Column(spacing=8, controls=[
                     caps("COMING SOON · 社群功能"), serif("社群功能還沒開通", 20),
                     sans("負責的組員照 README「社群功能設定」那一節接上 Supabase 後，這裡就能登入。"
                          "現在先看範例。", 14, BODY, height=1.7)]),
             )
         return ft.Container(
-            **CARD_KW, border_radius=22, padding=22,
+            bgcolor=CARD, border=hairline(), border_radius=22, padding=22,
             content=ft.Column(spacing=8, controls=[
                 caps("JOIN · 加入餐桌"), serif(title, 20), sans(body, 14, BODY, height=1.7),
                 ft.Container(height=4),
@@ -2538,7 +2474,7 @@ async def main(page: ft.Page, cloud=None):
 
                 share_text = f"加我好友，一起用 Table 席間約吃飯：{link}"
                 body.append(ft.Container(
-                    **CARD_KW, border_radius=22, padding=20,
+                    bgcolor=CARD, border=hairline(), border_radius=22, padding=20,
                     content=ft.Column(spacing=14, horizontal_alignment=ft.CrossAxisAlignment.CENTER, controls=[
                         caps("MY FRIEND LINK · 我的好友連結"),
                         ft.Image(src=qr_png(link, scale=6), width=200, height=200),
@@ -2618,9 +2554,8 @@ async def main(page: ft.Page, cloud=None):
                 render(keep_scroll=True)
             return handler
 
-        head = ft.Row(vertical_alignment=ft.CrossAxisAlignment.CENTER, spacing=12,
+        head = ft.Row(alignment=ft.MainAxisAlignment.SPACE_BETWEEN, vertical_alignment=ft.CrossAxisAlignment.CENTER,
                       controls=[section_label("RANKING", "愛店排行榜"),
-                                ft.Container(expand=True, height=1, bgcolor=LINE),
                                 ft.Row([chip("本週", state["board_days"] == 7, set_days(7)),
                                         chip("總榜", state["board_days"] == 0, set_days(0))], spacing=6)])
         out = [head]
@@ -2635,15 +2570,12 @@ async def main(page: ft.Page, cloud=None):
         for i, row in enumerate(rows or []):
             r = by_id.get(row["restaurant_id"])
             out.append(ft.Container(
-                **CARD_KW, border_radius=34, padding=pad(18, 12, 10, 12),
+                border=bottom_line(), padding=pad(0, 10, 0, 10),
                 on_click=(lambda e, r=r: open_overlay("place", restaurant=r)) if r else None,
-                content=ft.Row(spacing=14, vertical_alignment=ft.CrossAxisAlignment.CENTER, controls=[
-                    ft.Container(width=40, content=ft.Text(f"{i + 1:02d}", size=30, color=MUTED, italic=True,
-                                                           font_family=serif_family)),
-                    ft.Container(width=1, height=44, bgcolor=LINE),
-                    thumb(row["restaurant_id"], row["restaurant_name"], 64),
-                    ft.Column(spacing=4, expand=True, controls=[
-                        serif(row["restaurant_name"], 18, max_lines=1, height=1.3),
+                content=ft.Row(spacing=12, vertical_alignment=ft.CrossAxisAlignment.CENTER, controls=[
+                    ft.Container(width=30, content=serif(f"{i + 1:02d}", 18, ACCENT if i < 3 else MUTED, height=1.0)),
+                    ft.Column(spacing=2, expand=True, controls=[
+                        serif(row["restaurant_name"], 17, max_lines=1, height=1.3),
                         sans(f"{row.get('area', '')} · {row['boosters']} 人助力", 11, MUTED, spacing=0.3)]),
                     boost_button(row["restaurant_id"], row["restaurant_name"], row.get("area", "")),
                 ])))
@@ -2692,7 +2624,9 @@ async def main(page: ft.Page, cloud=None):
 
     def glass(content, height=64, padding=None):
         return ft.Container(
-            height=height, border_radius=height / 2, **FROST_KW, padding=padding,
+            height=height, border_radius=height / 2, bgcolor=ft.Colors.with_opacity(0.74, CARD),
+            blur=ft.Blur(22, 22), border=hairline(ft.Colors.with_opacity(0.95, LINE)), padding=padding,
+            shadow=ft.BoxShadow(blur_radius=30, color=ft.Colors.with_opacity(0.08, INK), offset=ft.Offset(0, 10)),
             content=content,
         )
 
@@ -2706,20 +2640,6 @@ async def main(page: ft.Page, cloud=None):
             return ("overlay", ov["kind"], id(ov.get("post")), id(ov.get("restaurant")), state["step"],
                     ov.get("meetup_id"), ov.get("step"), len(ov.get("answers", [])))
         return ("tab", state["tab"])
-
-    def backdrop(cw: int):
-        """背景：乾淨的奶茶色，加三團很柔的色光（邊緣完全淡出，沒有線條）。
-        毛玻璃要「後面有東西」才看得出來，這些色光就是給它模糊用的。"""
-        def glow(color: str, size: float, **pos):
-            return ft.Container(**pos, width=size, height=size, border_radius=size / 2,
-                                gradient=ft.RadialGradient(colors=[ft.Colors.with_opacity(0.55, color),
-                                                                   ft.Colors.with_opacity(0.0, color)]))
-        return [
-            ft.Container(left=0, top=0, right=0, bottom=0, bgcolor=BG),
-            glow("#E8BF98", cw * 1.0, right=-cw * 0.35, top=cw * 0.25),      # 杏桃色：在主卡片後面
-            glow("#AEB58E", cw * 0.9, left=-cw * 0.4, top=cw * 0.75),       # 鼠尾草綠
-            glow("#E2C4B6", cw * 0.9, right=-cw * 0.3, bottom=-cw * 0.2),   # 玫瑰奶茶：在導覽列後面
-        ]
 
     def render(keep_scroll: bool = False):
         nonlocal body_list
@@ -2743,7 +2663,7 @@ async def main(page: ft.Page, cloud=None):
         current_key["value"] = key
         body_list.controls = controls
 
-        layers = [*backdrop(cw), ft.Container(left=0, top=0, right=0, bottom=0, content=body_list)]
+        layers = [ft.Container(left=0, top=0, right=0, bottom=0, content=body_list)]
         if ov and ov["kind"] == "post":
             layers.append(ft.Container(left=PAD, right=PAD, bottom=22,
                                        content=glass(detail_bar(ov["post"]), padding=pad(0, 0, 8, 0))))
@@ -2754,13 +2674,12 @@ async def main(page: ft.Page, cloud=None):
             layers.append(ft.Container(left=PAD, right=PAD, bottom=22,
                                        content=glass(ft.Row([nav_item(i) for i in NAV], spacing=0))))
             layers.append(ft.Container(
-                left=(cw - 64) / 2, bottom=22 + 22, width=64, height=64, border_radius=32,
-                gradient=ft.LinearGradient(begin=ft.Alignment(-1, -1), end=ft.Alignment(1, 1), colors=[OLIVE, OLIVE_DARK]),
-                border=border_all(4, ft.Colors.with_opacity(0.85, "#FFFFFF")),
-                shadow=ft.BoxShadow(blur_radius=22, color=ft.Colors.with_opacity(0.30, OLIVE_DARK), offset=ft.Offset(0, 8)),
+                left=(cw - 56) / 2, bottom=22 + 64 - 56 + 16, width=56, height=56, border_radius=28,
+                bgcolor=INK, border=border_all(4, BG),
+                shadow=ft.BoxShadow(blur_radius=20, color=ft.Colors.with_opacity(0.22, INK), offset=ft.Offset(0, 8)),
                 alignment=ft.Alignment.CENTER, tooltip="記錄這一餐", ink=True,
                 on_click=lambda e: open_overlay("record"),
-                content=ft.Icon(ft.Icons.ADD, size=28, color=ON_OLIVE),
+                content=ft.Icon(ft.Icons.ADD, size=24, color=BG),
             ))
         frame.content = ft.Stack(layers)
         page.update()
