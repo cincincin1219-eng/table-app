@@ -52,6 +52,7 @@ LINE_SOFT = "#F1EEE8"
 INK = "#1C1B18"         # 深炭灰
 BODY = "#3A3833"
 MUTED = "#6E6B64"       # 霧灰（比 #78756E 深一點，對比度才夠）
+COFFEE = "#6F4E37"      # 咖啡色：主要按鈕、選中的標籤、＋
 ACCENT = "#B85D43"      # 陶土紅：只用在「同感」「想去」
 EMPTY = "#EFE9DF"       # 沒照片時的底色
 AVATAR_COLORS = ["#EFE6DA", "#E4E8DD", "#F1E1D8", "#E9E3EC", "#E2E6EA"]
@@ -399,7 +400,8 @@ async def main(page: ft.Page, cloud=None):
         "origin": "lib", "area": "全部", "explore_limit": 20,
         "step": 1, "minutes": None, "budget": None, "party": None, "tags": set(), "allergens": set(),
         "journal_view": "grid", "recap_year": now0.year, "recap_month": now0.month, "recap_kind": "dump",
-        "friends": None, "pending_friend": None,
+        "friends": None, "pending_friend": None, "pending_meet": None,
+        "meet_view": "find", "schedule": None,
     }
 
     def content_width() -> int:
@@ -433,7 +435,7 @@ async def main(page: ft.Page, cloud=None):
         row.append(sans(label, 14 if height >= 44 else 13, fg, ft.FontWeight.W_500, spacing=0.6))
         return ft.Button(
             content=ft.Row(row, spacing=6, tight=True, alignment=ft.MainAxisAlignment.CENTER),
-            url=url, expand=expand, height=height, bgcolor=INK if filled else CARD, color=fg,
+            url=url, expand=expand, height=height, bgcolor=COFFEE if filled else CARD, color=fg,
             style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=height / 2), elevation=0,
                                  side=None if filled else ft.BorderSide(1, LINE)),
         )
@@ -444,7 +446,7 @@ async def main(page: ft.Page, cloud=None):
 
     def pill(label: str, on_click, filled: bool = True, expand: bool = False, icon=None, accent: bool = False):
         fg = CARD if filled else (ACCENT if accent else INK)
-        bg = (ACCENT if accent else INK) if filled else None
+        bg = (ACCENT if accent else COFFEE) if filled else None
         row = [ft.Icon(icon, size=18, color=fg)] if icon else []
         row.append(sans(label, 14, fg, ft.FontWeight.W_500, spacing=0.6))
         return ft.Container(
@@ -464,7 +466,7 @@ async def main(page: ft.Page, cloud=None):
     def chip(label: str, selected: bool, on_click):
         return ft.Container(
             height=36, border_radius=18, padding=pad(14, 0, 14, 0), alignment=ft.Alignment.CENTER,
-            bgcolor=INK if selected else CARD, border=hairline(INK if selected else LINE),
+            bgcolor=COFFEE if selected else CARD, border=hairline(COFFEE if selected else LINE),
             on_click=on_click, content=sans(label, 13, CARD if selected else INK),
         )
 
@@ -1255,7 +1257,7 @@ async def main(page: ft.Page, cloud=None):
                                               content=ft.Column([caps(k, 10), sans(v, 14, max_lines=1)], spacing=4))
                                  for i, (k, v) in enumerate(facts)])),
                 ft.Row([pill("就吃這家，記下來", eat_here, expand=True),
-                        pill("揪人一起吃", lambda e: open_overlay("newmeet", radar=False, restaurant=r),
+                        pill("揪人一起吃", newmeet_opener(radar=False, restaurant=r),
                              filled=False, accent=True, icon=ft.Icons.GROUPS_OUTLINED)], spacing=10),
                 place_card(r, f"從{origin_building().name}走過去約 {walk} 分鐘"),
                 ft.Column(spacing=10, controls=[
@@ -1442,7 +1444,7 @@ async def main(page: ft.Page, cloud=None):
         else:
             controls += [pick_card(p, i + 1) for i, p in enumerate(picks)]
             controls.append(ft.Container(
-                border_radius=22, padding=20, bgcolor=INK, on_click=lambda e: open_surprise(q), ink=True,
+                border_radius=22, padding=20, bgcolor=COFFEE, on_click=lambda e: open_surprise(q), ink=True,
                 content=ft.Row(vertical_alignment=ft.CrossAxisAlignment.CENTER, controls=[
                     ft.Column(spacing=4, expand=True, controls=[
                         serif("還是選不出來？", 19, BG), sans("驚喜一下，從符合條件的店抽一家。", 13, "#D8D3CA")]),
@@ -1723,6 +1725,8 @@ async def main(page: ft.Page, cloud=None):
         if ready():
             ok, rows = await cloud_call(cloud.open_meetups(), quiet=True)
             state["meetups"] = rows if ok else (state["meetups"] or [])
+            ok, rows = await cloud_call(cloud.my_schedule(), quiet=True)
+            state["schedule"] = rows if ok else (state["schedule"] or [])
 
     async def load_board():
         if ready():
@@ -1957,11 +1961,13 @@ async def main(page: ft.Page, cloud=None):
         full = len(members) >= m["capacity"]
         if m.get("joined"):
             action = pill("查看", meetup_opener(m["id"]), filled=False)
+        elif m.get("invited"):
+            action = pill("回覆邀請", meetup_opener(m["id"]), accent=True)
         elif full:
             action = sans("人數已滿", 12, MUTED)
         else:
             action = pill("加入", join_handler(m["id"]), accent=True)
-        when = meetup_when(m) + (" · 好友限定" if m.get("friends_only") else "")
+        when = meetup_when(m) + (" · 私人" if m.get("is_private") else " · 好友限定" if m.get("friends_only") else "")
         lines = [caps(when, 11, ACCENT if m["kind"] == "radar" else MUTED),
                  serif(m["restaurant_name"], 20, max_lines=1, height=1.3)]
         if m.get("theme"):
@@ -1994,10 +2000,182 @@ async def main(page: ft.Page, cloud=None):
             if state["friends"] is None:
                 await load_friends()
             ok, members = await cloud_call(cloud.meetup_members(mid), quiet=True)
+            ok2, invites = await cloud_call(cloud.meetup_invites(mid), quiet=True)
+            ok3, code = await cloud_call(cloud.meetup_invite_code(mid), quiet=True)
             ov = state["overlay"]
             if ov and ov.get("meetup_id") == mid:
                 ov["members"] = members if ok else []
+                ov["invites"] = invites if ok2 else []
+                ov["code"] = code if ok3 else ""
                 render(keep_scroll=True)
+
+    def newmeet_opener(**kw):
+        async def handler(e):
+            open_overlay("newmeet", **kw)
+            if ready() and state["friends"] is None:
+                await load_friends()
+                if state["overlay"] and state["overlay"]["kind"] == "newmeet":
+                    render(keep_scroll=True)
+        return handler
+
+    def meet_link(code: str) -> str:
+        return f"{(SITE_URL or '').rstrip('/')}/#/meet/{code}"
+
+    def meet_code_in(route: str | None) -> str | None:
+        found = re.search(r"meet/([A-Za-z0-9]{6,12})", route or "")
+        return found.group(1).upper() if found else None
+
+    def invite_section(m: dict, ov: dict):
+        """飯局頁裡的「邀請」區：誰回覆了、點名邀請好友、分享私人邀請連結。"""
+        mid = m["id"]
+        invites = ov.get("invites") or []
+        label = {"invited": "還沒回覆", "accepted": "已接受", "declined": "婉拒"}
+        rows = [ft.Row(spacing=10, controls=[
+            avatar((x["display_name"] or "?")[:1], 26), ft.Container(expand=True, content=sans(x["display_name"], 13)),
+            sans(label.get(x["status"], x["status"]), 12, ACCENT if x["status"] == "declined" else MUTED)])
+            for x in invites]
+        out = [section_label("INVITES", "邀請"), *(rows or [sans("還沒有邀請任何人。", 13, MUTED)])]
+        if m.get("mine"):
+            taken = {x["user_id"] for x in invites if x["status"] != "declined"}
+            member_names = set(m.get("member_names") or [])
+            pickable = [f for f in (state["friends"] or {}).get("list", [])
+                        if f["user_id"] not in taken and f["display_name"] not in member_names]
+            chosen = ov.setdefault("pick", set())
+
+            def toggle(uid):
+                def handler(e):
+                    chosen.symmetric_difference_update({uid})
+                    render(keep_scroll=True)
+                return handler
+
+            async def send(e):
+                if not chosen:
+                    toast("先選要邀請的好友")
+                    return
+                ok, n = await cloud_call(cloud.invite_friends(mid, list(chosen)))
+                if ok:
+                    toast(f"已邀請 {n} 位好友，他們會在「我的行程」看到")
+                    chosen.clear()
+                    await open_meetup(mid)
+
+            if pickable:
+                out.append(ft.Row([chip(f["display_name"], f["user_id"] in chosen, toggle(f["user_id"]))
+                                   for f in pickable], wrap=True, spacing=8, run_spacing=8))
+                out.append(pill(f"邀請 {len(chosen)} 位好友" if chosen else "邀請好友", send, filled=bool(chosen)))
+            elif state["friends"] is not None and not state["friends"]["list"]:
+                out.append(ft.TextButton(content=sans("還沒有好友，先去分享好友連結 →", 12, ACCENT), on_click=open_friends))
+
+        if ov.get("code"):
+            link = meet_link(ov["code"])
+
+            async def by_copy(e):
+                await copy_text(link)
+
+            text = f"一起吃 {m['restaurant_name']}？點連結加入：{link}"
+            out.append(sans("不是好友的人，傳這個飯局專屬的連結給他；點開就直接加入，看不到你其他的飯局。",
+                            12, MUTED, height=1.7))
+            out.append(ft.Row([link_button("用 LINE 邀請", "https://line.me/R/share?text=" + urllib.parse.quote(text),
+                                           filled=False, expand=True),
+                               pill("複製連結", by_copy, filled=False, expand=True)], spacing=10))
+        return ft.Column(out, spacing=10)
+
+    def gcal_url(row: dict) -> str:
+        """一鍵加進 Google 日曆：真正的提醒交給手機行事曆。"""
+        start, end = to_taipei(row["starts_at"]), to_taipei(row["expires_at"])
+        r = by_id.get(row["restaurant_id"])
+        utc = lambda t: (t - timedelta(hours=8)).strftime("%Y%m%dT%H%M%SZ")    # noqa: E731
+        details = f"台大吃什麼飯局 · 主揪 {row['host_name']} · {len(row.get('member_names') or [])}/{row['capacity']} 人"
+        q = {"action": "TEMPLATE", "text": f"飯局｜{row['restaurant_name']}",
+             "dates": f"{utc(start)}/{utc(start + timedelta(hours=1))}", "details": details,
+             "location": place_query(r) if r else row["restaurant_name"]}
+        return "https://calendar.google.com/calendar/render?" + urllib.parse.urlencode(q)
+
+    def day_label(t) -> str:
+        today = taipei_now().date()
+        d = t.date()
+        if d == today:
+            return "今天"
+        if d == today + timedelta(days=1):
+            return "明天"
+        return f"{t.month}/{t.day}（{WEEKDAYS[t.weekday()]}）"
+
+    def countdown(row: dict) -> str:
+        start, now = to_taipei(row["starts_at"]), taipei_now()
+        if row["status"] == "cancelled":
+            return "已取消"
+        mins = int((start - now).total_seconds() // 60)
+        if mins <= 0:
+            return "進行中"
+        if mins < 60:
+            return f"還有 {mins} 分鐘"
+        if mins < 24 * 60:
+            return f"還有 {mins // 60} 小時 {mins % 60} 分"
+        return f"{start:%H:%M}"
+
+    def schedule_card(row: dict):
+        start = to_taipei(row["starts_at"])
+        r = by_id.get(row["restaurant_id"])
+        cancelled = row["status"] == "cancelled"
+        role = {"host": "你是主揪", "joined": "已加入", "invited": f"{row['host_name']} 邀請你"}[row["my_role"]]
+        scope = {"private": " · 私人", "friends": " · 好友限定"}.get(row.get("visibility"), "")
+        members = row.get("member_names") or []
+        lines = [ft.Row(alignment=ft.MainAxisAlignment.SPACE_BETWEEN, controls=[
+                     caps(f"{start:%H:%M} · {countdown(row)}", 11, MUTED if cancelled else ACCENT),
+                     caps(role + scope, 11, MUTED)]),
+                 serif(row["restaurant_name"], 20, MUTED if cancelled else INK, max_lines=1, height=1.3),
+                 sans(f"{'、'.join(members[:4])}{' 等' if len(members) > 4 else ''} · {len(members)}/{row['capacity']} 人",
+                      12, MUTED, max_lines=1)]
+        if row["my_role"] == "host" and (row.get("invited_count") or row.get("declined_count")):
+            lines.append(sans(f"等待回覆 {row.get('invited_count', 0)} 位 · 婉拒 {row.get('declined_count', 0)} 位",
+                              12, BODY))
+        if r and not cancelled:
+            walk = walking_minutes(origin_building(), r)
+            open_left = minutes_until_close(r, start)
+            note = f"從{origin_building().name}走 {walk} 分鐘"
+            if open_left is None:
+                note += " · ⚠ 那時候店沒開"
+            elif open_left < 45:
+                note += f" · 那時候離打烊只剩 {open_left} 分"
+            lines.append(sans(note, 12, ACCENT if open_left is None or open_left < 45 else MUTED))
+        if cancelled:
+            lines.append(sans("主揪取消了這個飯局", 12, ACCENT))
+        actions = []
+        if not cancelled and row["my_role"] == "invited":
+            async def go(e, mid=row["id"]):
+                await open_meetup(mid)
+            actions = [pill("看邀請", go, expand=True)]
+        elif not cancelled:
+            if r:
+                actions.append(link_button("導航", walk_url(r), filled=False, icon=ft.Icons.DIRECTIONS_WALK, height=40))
+            actions.append(link_button("加入行事曆", gcal_url(row), filled=False, icon=ft.Icons.EVENT, height=40))
+            actions.append(pill("查看", meetup_opener(row["id"]), filled=False))
+        return ft.Container(
+            bgcolor=CARD, border=hairline(COFFEE if row["my_role"] == "invited" and not cancelled else LINE),
+            border_radius=20, padding=pad(18, 16, 14, 14),
+            content=ft.Column([*lines, *([ft.Row(actions, spacing=8, wrap=True, run_spacing=8)] if actions else [])],
+                              spacing=6))
+
+    def schedule_view():
+        rows = state["schedule"]
+        if rows is None:
+            return [sans("載入中…", 13, MUTED)]
+        pending = [x for x in rows if x["my_role"] == "invited" and x["status"] == "open"]
+        others = [x for x in rows if x not in pending]
+        out = []
+        if pending:
+            out.append(section_label("INVITES", f"{len(pending)} 個邀請等你回覆"))
+            out += [schedule_card(x) for x in pending]
+        last = None
+        for x in others:
+            label = day_label(to_taipei(x["starts_at"]))
+            if label != last:
+                out.append(section_label("SCHEDULE", label))
+                last = label
+            out.append(schedule_card(x))
+        if not rows:
+            out.append(sans("還沒有行程。加入一個飯局，或開一團邀好友吧。", 13, MUTED))
+        out.append(sans("網頁沒辦法穩定推播通知，按「加入行事曆」讓手機在飯局前提醒你。", 11, MUTED, height=1.7))
+        return out
 
     def meet_screen(cw: int):
         async def refresh(e):
@@ -2015,10 +2193,24 @@ async def main(page: ft.Page, cloud=None):
             controls.append(login_card("找人一起吃飯", "取個暱稱加入後，可以開飯局、加入別人的飯局，"
                                                       "或丟一個 1 小時內有效的「現在就走」吃飯雷達。"))
             return [ft.Container(padding=pad(PAD, 20, PAD, 0), content=ft.Column(controls, spacing=18))]
+        pending_n = sum(1 for x in state["schedule"] or [] if x["my_role"] == "invited" and x["status"] == "open")
+
+        def set_view(v):
+            def handler(e):
+                state["meet_view"] = v
+                render(keep_scroll=True)
+            return handler
+
+        controls.append(ft.Row([text_tab("找飯局", state["meet_view"] == "find", set_view("find")),
+                                text_tab(f"我的行程（{pending_n} 個邀請）" if pending_n else "我的行程",
+                                         state["meet_view"] == "schedule", set_view("schedule"))], spacing=22))
+        if state["meet_view"] == "schedule":
+            controls += schedule_view()
+            return [ft.Container(padding=pad(PAD, 20, PAD, 0), content=ft.Column(controls, spacing=16))]
         controls.append(ft.Row([
-            pill("現在就走", lambda e: open_overlay("newmeet", radar=True), filled=False, accent=True,
+            pill("現在就走", newmeet_opener(radar=True), filled=False, accent=True,
                  expand=True, icon=ft.Icons.RADAR),
-            pill("開一個飯局", lambda e: open_overlay("newmeet", radar=False), expand=True, icon=ft.Icons.ADD),
+            pill("開一個飯局", newmeet_opener(radar=False), expand=True, icon=ft.Icons.ADD),
         ], spacing=10))
         rows = state["meetups"]
         if rows is None:
@@ -2059,8 +2251,13 @@ async def main(page: ft.Page, cloud=None):
                         serif("這個飯局已經結束或被取消了", 22), sans("回到飯局頁看看其他團吧。", 14, MUTED)]))]
         r = by_id.get(m["restaurant_id"])
         members = ov.get("members") or []
-        blocks = [caps(meetup_when(m), 11, ACCENT if m["kind"] == "radar" else MUTED),
+        scope = "私人飯局" if m.get("is_private") else "好友限定" if m.get("friends_only") else ""
+        blocks = [caps(meetup_when(m) + (f" · {scope}" if scope else ""), 11, ACCENT if m["kind"] == "radar" else MUTED),
                   serif(m["restaurant_name"], 30, weight=ft.FontWeight.W_600, height=1.3)]
+        if m.get("invited") and not m.get("joined"):
+            blocks.append(ft.Container(bgcolor=CARD, border=hairline(COFFEE), border_radius=16, padding=14,
+                                       content=sans(f"{m['host_name']} 邀請你一起吃。接受後會加進「我的行程」；"
+                                                    "婉拒的話主揪只會看到「婉拒」，不用另外說明。", 13, BODY, height=1.7)))
         if m.get("theme"):
             blocks.append(sans(m["theme"], 15, BODY, height=1.8))
         if r:
@@ -2096,7 +2293,7 @@ async def main(page: ft.Page, cloud=None):
 
             blocks.append(ft.Column(spacing=10, controls=[
                 section_label("ICEBREAKER", "破冰字卡，大家輪流抽"),
-                ft.Container(bgcolor=INK, border_radius=22, padding=24, height=200, on_click=flip(1),
+                ft.Container(bgcolor=COFFEE, border_radius=22, padding=24, height=200, on_click=flip(1),
                              content=ft.Column(spacing=12, alignment=ft.MainAxisAlignment.SPACE_BETWEEN, controls=[
                                  caps(f"CARD {idx + 1:02d} / {len(cards):02d}", 11, "#B5B0A7"),
                                  serif(cards[idx], 20, BG, height=1.6),
@@ -2107,6 +2304,34 @@ async def main(page: ft.Page, cloud=None):
                 *[ft.Container(border=bottom_line(), padding=pad(0, 8, 0, 10), content=ft.Column(spacing=4, controls=[
                     serif(name, 16, height=1.3), sans(how, 13, BODY, height=1.7)])) for name, how in games],
             ]))
+
+        if m.get("joined"):
+            blocks.append(invite_section(m, ov))
+
+        async def answer_invite(accept: bool):
+            ok, res = await cloud_call(cloud.respond_invite(mid, accept))
+            if not ok:
+                return
+            done, reason = res
+            toast(("接受了！已加進「我的行程」" if accept else "已婉拒，主揪會看到") if done else reason)
+            state["feed"] = None
+            await load_meetups()
+            if accept and done:
+                await open_meetup(mid)
+            else:
+                state["overlay"] = None
+                render()
+
+        async def accept_invite(e):
+            if not store.pact:
+                async def then():
+                    await answer_invite(True)
+                pact_dialog(then=then)
+                return
+            await answer_invite(True)
+
+        async def decline_invite(e):
+            await answer_invite(False)
 
         async def leave(e):
             ok, _ = await cloud_call(cloud.leave_meetup(mid))
@@ -2122,6 +2347,9 @@ async def main(page: ft.Page, cloud=None):
             actions.append(link_button("導航", walk_url(r), filled=False, icon=ft.Icons.DIRECTIONS_WALK))
         if m.get("joined"):
             actions.append(pill("取消飯局" if m.get("mine") else "退出飯局", leave, filled=False, expand=True))
+        elif m.get("invited"):
+            actions.append(pill("婉拒", decline_invite, filled=False, expand=True))
+            actions.append(pill("接受邀請", accept_invite, expand=True))
         else:
             actions.append(pill("加入", join_handler(mid), accent=True, expand=True))
         blocks.append(ft.Row(actions, spacing=10))
@@ -2136,7 +2364,7 @@ async def main(page: ft.Page, cloud=None):
         radar = bool(ov.get("radar"))
         d = ov.setdefault("draft", {"name": "", "restaurant": ov.get("restaurant"), "day": 0, "time": "",
                                     "capacity": 2 if radar else 4, "theme": "", "pact": store.pact,
-                                    "friends_only": bool(ov.get("friends_only"))})
+                                    "vis": ov.get("vis", "public"), "invite": set()})
         if d["restaurant"] and not d["name"]:
             d["name"] = d["restaurant"].name
         now = taipei_now()
@@ -2145,15 +2373,16 @@ async def main(page: ft.Page, cloud=None):
         def pick(r):
             def handler(e):
                 d["name"], d["restaurant"] = r.name, r
-                name_field.value = r.name
-                suggest_row.controls = []
-                name_field.update()
-                suggest_row.update()
+                render(keep_scroll=True)                  # 重畫：顯示那個時段有沒有營業
             return handler
 
         def on_name(e):
             d["name"] = name_field.value or ""
+            before = d["restaurant"]
             d["restaurant"] = next((x for x in restaurants if x.name == d["name"].strip()), None)
+            if d["restaurant"] is not None and d["restaurant"] is not before:
+                render(keep_scroll=True)                  # 打完完整店名：顯示營業檢查
+                return
             q = d["name"].strip()
             suggest_row.controls = [chip(r.name, False, pick(r)) for r in restaurants
                                     if q and q in r.name and r.name != q][:6]
@@ -2200,17 +2429,26 @@ async def main(page: ft.Page, cloud=None):
                 hh, mm = map(int, d["time"].split(":"))
                 starts = (now + timedelta(days=d["day"])).replace(hour=hh, minute=mm, second=0, microsecond=0)
             ok, mid = await cloud_call(cloud.create_meetup(r.id, r.name, r.area, starts, d["capacity"],
-                                                           d["theme"].strip(), radar, d["friends_only"]))
+                                                           d["theme"].strip(), radar, d["vis"] == "friends",
+                                                           d["vis"] == "private"))
             if not ok:
                 return
             await store.set_pact()
-            toast(("只有好友看得到。" if d["friends_only"] else "")
-                  + ("雷達丟出去了，1 小時內有效" if radar else "飯局開好了，等大家加入"))
+            invited = 0
+            if d["invite"] and d["vis"] != "public":
+                ok, invited = await cloud_call(cloud.invite_friends(mid, list(d["invite"])))
+                invited = invited if ok else 0
+            scope = {"friends": "只有好友看得到。", "private": "私人飯局：只有受邀的人看得到。"}.get(d["vis"], "")
+            toast(scope + (f"已邀請 {invited} 位好友。" if invited else "")
+                  + ("雷達丟出去了，1 小時內有效" if radar else "飯局開好了"))
             state["overlay"] = None
             state["tab"] = "meet"
+            state["meet_view"] = "schedule" if d["vis"] != "public" else "find"
             state["feed"] = None
             await load_meetups()
             render()
+            if d["vis"] == "private" and not invited:
+                await open_meetup(mid)                      # 還沒邀人：直接打開飯局頁，可以邀好友或傳連結
 
         head = ft.Row(vertical_alignment=ft.CrossAxisAlignment.CENTER, controls=[
             ft.IconButton(icon=ft.Icons.CLOSE, icon_color=INK, tooltip="取消", on_click=lambda e: close_overlay()),
@@ -2227,17 +2465,53 @@ async def main(page: ft.Page, cloud=None):
                                    ft.Row([chip(t, d["time"] == t, setter("time", t)) for t in valid_times],
                                           wrap=True, spacing=8, run_spacing=8)
                                    if valid_times else sans("今天已經沒有時段了，選明天吧。", 13, MUTED)], spacing=10))
+        r_pick = d["restaurant"]
+        if r_pick and (radar or d["time"]):
+            if radar:
+                at = now
+            else:
+                hh, mm = map(int, d["time"].split(":"))
+                at = (now + timedelta(days=d["day"])).replace(hour=hh, minute=mm, second=0, microsecond=0)
+            left = minutes_until_close(r_pick, at)
+            if left is None:
+                ok_times = [t for t in valid_times if minutes_until_close(
+                    r_pick, (now + timedelta(days=d["day"])).replace(hour=int(t[:2]), minute=int(t[3:]),
+                                                                     second=0, microsecond=0)) is not None]
+                tip = f"可以改成 {'、'.join(ok_times[:3])}" if ok_times else "這天都沒開，換一天或換一家吧"
+                form.append(sans(f"⚠ {r_pick.name} 那時候沒有營業（那天 {hours_today(r_pick, at).replace('今天', '').strip()}）。{tip}",
+                                 13, ACCENT, height=1.6))
+            elif left < 45:
+                form.append(sans(f"提醒：那時候離打烊只剩 {left} 分鐘，可能吃不完。", 13, ACCENT, height=1.6))
+            else:
+                form.append(sans(f"✓ {r_pick.name} 那時候有營業", 12, MUTED))
         form.append(ft.Column([section_label("HOW MANY", "人數上限（含你）"),
                                ft.Row([chip(f"{n} 人", d["capacity"] == n, setter("capacity", n)) for n in range(2, 7)],
                                       wrap=True, spacing=8)], spacing=10))
         form.append(ft.Column([section_label("THEME", "一句話說明（可略過）"), theme_field], spacing=10))
+        explain = {"public": "全校同學都看得到，適合認識新朋友。",
+                   "friends": "只有你的好友看得到、加得進來，不會出現在校園動態。",
+                   "private": "只有你邀請的人看得到：在下面點名好友，或開團後傳飯局專屬連結。"}
         who = [section_label("WHO CAN SEE", "誰看得到"),
-               ft.Row([chip("全校同學", not d["friends_only"], setter("friends_only", False)),
-                       chip("只給好友", d["friends_only"], setter("friends_only", True))], spacing=8),
-               sans("只給好友：不會出現在校園動態，只有你的好友看得到、加得進來。" if d["friends_only"] else
-                    "全校同學都看得到，適合認識新朋友。", 12, MUTED, height=1.6)]
-        if d["friends_only"] and state["friends"] is not None and not state["friends"]["list"]:
-            who.append(ft.TextButton(content=sans("你還沒有好友，先去分享好友連結 →", 12, ACCENT), on_click=open_friends))
+               ft.Row([chip("全校同學", d["vis"] == "public", setter("vis", "public")),
+                       chip("只給好友", d["vis"] == "friends", setter("vis", "friends")),
+                       chip("私人", d["vis"] == "private", setter("vis", "private"))], spacing=8, wrap=True),
+               sans(explain[d["vis"]], 12, MUTED, height=1.6)]
+        if d["vis"] != "public":
+            friends = (state["friends"] or {}).get("list", [])
+
+            def toggle(uid):
+                def handler(e):
+                    d["invite"].symmetric_difference_update({uid})
+                    render(keep_scroll=True)
+                return handler
+
+            if friends:
+                who.append(section_label("INVITE", f"點名邀請（已選 {len(d['invite'])} 位）"))
+                who.append(ft.Row([chip(f["display_name"], f["user_id"] in d["invite"], toggle(f["user_id"]))
+                                   for f in friends], wrap=True, spacing=8, run_spacing=8))
+                who.append(sans("被邀請的人會在「我的行程」看到邀請卡，可以接受或婉拒。", 12, MUTED, height=1.6))
+            elif state["friends"] is not None:
+                who.append(ft.TextButton(content=sans("你還沒有好友，先去分享好友連結 →", 12, ACCENT), on_click=open_friends))
         form.append(ft.Column(who, spacing=10))
         form.append(ft.Container(
             bgcolor=CARD, border=hairline(ACCENT if d["pact"] else LINE), border_radius=16, padding=16,
@@ -2301,6 +2575,7 @@ async def main(page: ft.Page, cloud=None):
         await refresh_tab(state["tab"])
         render(keep_scroll=True)
         await accept_pending_friend()
+        await accept_pending_meet()
 
     async def sign_out(e=None):
         cloud.sign_out()
@@ -2418,6 +2693,34 @@ async def main(page: ft.Page, cloud=None):
 
     def friend_ids() -> set:
         return {x["user_id"] for x in (state["friends"] or {}).get("list", [])}
+
+    async def accept_pending_meet():
+        """有人用飯局邀請連結打開 App：加入後直接進那個飯局。"""
+        code = state["pending_meet"]
+        if not code or not cloud.enabled:
+            return
+        if not ready():
+            if not (state["overlay"] and state["overlay"]["kind"] == "login"):
+                open_overlay("login")
+            toast("先取個暱稱加入，就會自動加入朋友的飯局")
+            return
+        state["pending_meet"] = None
+        if not store.pact:
+            async def then():
+                state["pending_meet"] = code
+                await accept_pending_meet()
+            pact_dialog(then=then)
+            return
+        ok, res = await cloud_call(cloud.join_by_invite_code(code))
+        if ok:
+            joined, reason, mid, name = res
+            toast(f"加入了 {name} 的飯局！已加進「我的行程」" if joined else reason)
+            await load_meetups()
+            if joined and mid:
+                state["tab"] = "meet"
+                await open_meetup(mid)
+            else:
+                render(keep_scroll=True)
 
     async def accept_pending_friend():
         """有人用好友連結打開 App：加入後自動成為好友。"""
@@ -2675,7 +2978,7 @@ async def main(page: ft.Page, cloud=None):
                                        content=glass(ft.Row([nav_item(i) for i in NAV], spacing=0))))
             layers.append(ft.Container(
                 left=(cw - 56) / 2, bottom=22 + 64 - 56 + 16, width=56, height=56, border_radius=28,
-                bgcolor=INK, border=border_all(4, BG),
+                bgcolor=COFFEE, border=border_all(4, BG),
                 shadow=ft.BoxShadow(blur_radius=20, color=ft.Colors.with_opacity(0.22, INK), offset=ft.Offset(0, 8)),
                 alignment=ft.Alignment.CENTER, tooltip="記錄這一餐", ink=True,
                 on_click=lambda e: open_overlay("record"),
@@ -2702,12 +3005,17 @@ async def main(page: ft.Page, cloud=None):
         if code:
             state["pending_friend"] = code
             await accept_pending_friend()
+        code = meet_code_in(getattr(page, "route", ""))
+        if code:
+            state["pending_meet"] = code
+            await accept_pending_meet()
 
     try:
         page.on_route_change = on_route_change
     except Exception:
         pass
     state["pending_friend"] = friend_code_in(getattr(page, "route", ""))     # 用好友連結打開的
+    state["pending_meet"] = meet_code_in(getattr(page, "route", ""))         # 用飯局邀請連結打開的
 
     render()
     if cloud.enabled and cloud.logged_in:                  # 上次登入過：自動接上
@@ -2717,6 +3025,7 @@ async def main(page: ft.Page, cloud=None):
             await refresh_tab(state["tab"])
         render(keep_scroll=True)
     await accept_pending_friend()
+    await accept_pending_meet()
 
 
 if __name__ == "__main__":

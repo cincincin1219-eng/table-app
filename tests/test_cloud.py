@@ -207,3 +207,43 @@ def test_fake_cloud_friends():
         assert [f["display_name"] for f in await fc.my_friends()] == ["安安"]
 
     run(scenario())
+
+
+def test_fake_cloud_private_meetups_and_schedule():
+    now = datetime(2026, 12, 2, 12, 0)
+    fc = FakeCloud(now=lambda: now)
+
+    async def login(email, name):
+        fc.sign_out()
+        await fc.send_code(email)
+        await fc.verify_code(email, "123456")
+        if not await fc.me():
+            await fc.setup_profile(name, "")
+        return fc.user_id
+
+    async def scenario():
+        host = await login("p1@ntu.edu.tw", "主揪")
+        code = await fc.my_friend_code()
+        yu = await login("p2@ntu.edu.tw", "小魚")
+        await fc.add_friend_by_code(code)
+        leo = await login("p3@ntu.edu.tw", "Leo")
+        await login("p1@ntu.edu.tw", "主揪")
+        mid = await fc.create_meetup("osm9", "小飯館兒", "公館", now + timedelta(hours=5), 4, "", False, False, True)
+        assert await fc.invite_friends(mid, [yu, leo]) == 1                  # Leo 不是好友
+        link = await fc.meetup_invite_code(mid)
+        await login("p2@ntu.edu.tw", "小魚")
+        rows = await fc.my_schedule()
+        assert rows[0]["my_role"] == "invited" and rows[0]["visibility"] == "private"
+        assert await fc.respond_invite(mid, True) == (True, "")
+        assert (await fc.my_schedule())[0]["my_role"] == "joined"
+        await login("p3@ntu.edu.tw", "Leo")
+        assert not [m for m in await fc.open_meetups() if m["id"] == mid]
+        assert (await fc.join_meetup(mid))[0] is False
+        ok, _, got, name = await fc.join_by_invite_code(link.lower())
+        assert ok and got == mid and name == "小飯館兒"
+        await login("p1@ntu.edu.tw", "主揪")
+        row = (await fc.my_schedule())[0]
+        assert row["my_role"] == "host" and len(row["member_names"]) == 3
+        assert {r["status"] for r in await fc.meetup_invites(mid)} == {"accepted"}
+
+    run(scenario())

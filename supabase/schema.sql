@@ -143,7 +143,23 @@ create table if not exists friend_requests (
 -- 舊資料庫升級用：重複執行也不會出錯
 alter table profiles add column if not exists friend_code text unique;
 alter table meetups add column if not exists visibility text not null default 'public'
-  check (visibility in ('public', 'friends'));
+  check (visibility in ('public', 'friends', 'private'));
+-- 舊資料庫：把可見範圍的規則換成三種（公開／好友／私人）
+alter table meetups drop constraint if exists meetups_visibility_check;
+alter table meetups add constraint meetups_visibility_check check (visibility in ('public', 'friends', 'private'));
+-- 私人飯局的邀請連結代碼
+alter table meetups add column if not exists invite_code text unique;
+
+-- 飯局邀請（點名邀請好友，對方接受／婉拒）
+create table if not exists meetup_invites (
+  meetup_id    bigint not null references meetups(id) on delete cascade,
+  user_id      uuid   not null references profiles(id) on delete cascade,
+  invited_by   uuid   references profiles(id) on delete set null,
+  status       text   not null default 'invited' check (status in ('invited', 'accepted', 'declined')),
+  created_at   timestamptz not null default now(),
+  responded_at timestamptz,
+  primary key (meetup_id, user_id)
+);
 
 -- 資料表只能透過函式存取
 do $$
@@ -151,7 +167,7 @@ declare t text;
 begin
   foreach t in array array['circles','allowed_emails','profiles','boosts','posts','reactions',
                            'meetups','meetup_members','activities','reports','blocks',
-                           'friendships','friend_requests'] loop
+                           'friendships','friend_requests','meetup_invites'] loop
     execute format('alter table %I enable row level security', t);
     execute format('revoke all on %I from anon, authenticated', t);
   end loop;
@@ -337,10 +353,12 @@ $$;
 
 -- ============ 吃飯組局與雷達 ============
 drop function if exists create_meetup(text, text, text, timestamptz, int, text, boolean);
+drop function if exists create_meetup(text, text, text, timestamptz, int, text, boolean, boolean);
 create or replace function create_meetup(p_restaurant_id text, p_name text, p_area text,
                                          p_starts_at timestamptz, p_capacity int, p_theme text,
                                          p_radar boolean default false,
-                                         p_friends_only boolean default false) returns bigint
+                                         p_friends_only boolean default false,
+                                         p_private boolean default false) returns bigint
 language plpgsql security definer set search_path = public as $$
 declare c int := my_circle(); mid bigint; s timestamptz; e timestamptz;
 begin
@@ -359,10 +377,10 @@ begin
                        starts_at, expires_at, capacity, theme, visibility)
   values (c, auth.uid(), case when p_radar then 'radar' else 'meal' end, coalesce(p_restaurant_id, ''),
           p_name, coalesce(p_area, ''), s, e, p_capacity, coalesce(p_theme, ''),
-          case when p_friends_only then 'friends' else 'public' end)
+          case when p_private then 'private' when p_friends_only then 'friends' else 'public' end)
   returning id into mid;
   insert into meetup_members (meetup_id, user_id) values (mid, auth.uid());
-  if p_friends_only then return mid; end if;          -- 好友限定的飯局不出現在校園動態
+  if p_private or p_friends_only then return mid; end if;   -- 好友／私人飯局不出現在校園動態
   insert into activities (circle_id, actor_id, verb, restaurant_id, restaurant_name, area, ref_id, extra)
   values (c, auth.uid(), case when p_radar then 'radar' else 'meetup' end, coalesce(p_restaurant_id, ''),
           p_name, coalesce(p_area, ''), mid, coalesce(p_theme, ''));
@@ -384,12 +402,19 @@ begin
   if exists (select 1 from meetup_members where meetup_id = p_id and user_id = auth.uid()) then
     return json_build_object('ok', true, 'reason', '');
   end if;
-  if m.visibility = 'friends' and not are_friends(auth.uid(), m.host_id) then
+  if m.visibility = 'friends' and not are_friends(auth.uid(), m.host_id)
+     and not exists (select 1 from meetup_invites where meetup_id = p_id and user_id = auth.uid()) then
     return json_build_object('ok', false, 'reason', '這是好友限定的飯局');
+  end if;
+  if m.visibility = 'private'
+     and not exists (select 1 from meetup_invites where meetup_id = p_id and user_id = auth.uid()) then
+    return json_build_object('ok', false, 'reason', '這是私人飯局，要收到邀請才能加入');
   end if;
   select count(*) into n from meetup_members where meetup_id = p_id;
   if n >= m.capacity then return json_build_object('ok', false, 'reason', '人數已滿'); end if;
   insert into meetup_members (meetup_id, user_id) values (p_id, auth.uid());
+  update meetup_invites set status = 'accepted', responded_at = now()
+  where meetup_id = p_id and user_id = auth.uid();
   return json_build_object('ok', true, 'reason', '');
 end $$;
 
@@ -400,6 +425,8 @@ begin
     update meetups set status = 'cancelled' where id = p_id;   -- 主揪離開 = 取消
   else
     delete from meetup_members where meetup_id = p_id and user_id = auth.uid();
+    update meetup_invites set status = 'declined', responded_at = now()
+    where meetup_id = p_id and user_id = auth.uid();
   end if;
 end $$;
 
@@ -409,7 +436,8 @@ create or replace function open_meetups()
 returns table (id bigint, kind text, host_id uuid, host_name text, restaurant_id text,
                restaurant_name text, area text, starts_at timestamptz, expires_at timestamptz,
                capacity int, theme text, member_names text[], joined boolean, mine boolean,
-               shared_places text[], same_dept int, friends_only boolean, host_is_friend boolean)
+               shared_places text[], same_dept int, friends_only boolean, host_is_friend boolean,
+               is_private boolean, invited boolean)
 language sql stable security definer set search_path = public as $$
   select m.id, m.kind, m.host_id, h.display_name, m.restaurant_id, m.restaurant_name, m.area,
          m.starts_at, m.expires_at, m.capacity, m.theme,
@@ -428,12 +456,18 @@ language sql stable security definer set search_path = public as $$
             where mm.meetup_id = m.id and p.id <> auth.uid() and p.dept <> ''
               and p.dept = (select dept from profiles where id = auth.uid())),
          m.visibility = 'friends',
-         are_friends(auth.uid(), m.host_id)
+         are_friends(auth.uid(), m.host_id),
+         m.visibility = 'private',
+         exists (select 1 from meetup_invites i where i.meetup_id = m.id and i.user_id = auth.uid()
+                 and i.status = 'invited')
   from meetups m join profiles h on h.id = m.host_id
   where m.circle_id = my_circle() and m.status = 'open' and m.expires_at > now()
     and not is_blocked_between(auth.uid(), m.host_id)
-    and (m.visibility = 'public' or m.host_id = auth.uid() or are_friends(auth.uid(), m.host_id)
-         or exists (select 1 from meetup_members mm where mm.meetup_id = m.id and mm.user_id = auth.uid()))
+    and (m.visibility = 'public' or m.host_id = auth.uid()
+         or (m.visibility = 'friends' and are_friends(auth.uid(), m.host_id))
+         or exists (select 1 from meetup_members mm where mm.meetup_id = m.id and mm.user_id = auth.uid())
+         or exists (select 1 from meetup_invites i where i.meetup_id = m.id and i.user_id = auth.uid()
+                    and i.status <> 'declined'))
   order by m.kind = 'radar' desc, m.starts_at;
 $$;
 
@@ -446,6 +480,118 @@ language sql stable security definer set search_path = public as $$
   where mm.meetup_id = p_id
     and exists (select 1 from meetup_members me where me.meetup_id = p_id and me.user_id = auth.uid())
   order by mm.joined_at;
+$$;
+
+-- ============ 邀請與行程 ============
+-- 主揪點名邀請好友（只能邀好友；已經在飯局裡的人略過）。回傳實際送出幾份邀請
+create or replace function invite_friends(p_id bigint, p_users uuid[]) returns int
+language plpgsql security definer set search_path = public as $$
+declare m meetups%rowtype; n int := 0; u uuid;
+begin
+  select * into m from meetups where id = p_id and circle_id = my_circle();
+  if m.id is null or m.host_id <> auth.uid() then raise exception 'NOT_HOST'; end if;
+  if m.status <> 'open' or m.expires_at <= now() then raise exception 'MEETUP_CLOSED'; end if;
+  foreach u in array coalesce(p_users, '{}') loop
+    continue when u = auth.uid() or not are_friends(auth.uid(), u) or is_blocked_between(auth.uid(), u);
+    continue when exists (select 1 from meetup_members where meetup_id = p_id and user_id = u);
+    insert into meetup_invites (meetup_id, user_id, invited_by) values (p_id, u, auth.uid())
+    on conflict (meetup_id, user_id) do update set status = 'invited', invited_by = auth.uid(),
+                                                   created_at = now(), responded_at = null;
+    n := n + 1;
+  end loop;
+  return n;
+end $$;
+
+-- 收到邀請的人：接受（＝加入，會檢查人數）或婉拒
+create or replace function respond_invite(p_id bigint, p_accept boolean) returns json
+language plpgsql security definer set search_path = public as $$
+declare r json;
+begin
+  if not exists (select 1 from meetup_invites where meetup_id = p_id and user_id = auth.uid()) then
+    return json_build_object('ok', false, 'reason', '找不到這份邀請');
+  end if;
+  if p_accept then
+    r := join_meetup(p_id);
+    return r;
+  end if;
+  update meetup_invites set status = 'declined', responded_at = now()
+  where meetup_id = p_id and user_id = auth.uid();
+  delete from meetup_members where meetup_id = p_id and user_id = auth.uid()
+    and not exists (select 1 from meetups where id = p_id and host_id = auth.uid());
+  return json_build_object('ok', true, 'reason', '已婉拒');
+end $$;
+
+-- 飯局的邀請連結代碼（主揪或成員都能拿，傳給還不是好友的人）
+create or replace function meetup_invite_code(p_id bigint) returns text
+language plpgsql security definer set search_path = public as $$
+declare code text;
+begin
+  if not exists (select 1 from meetup_members where meetup_id = p_id and user_id = auth.uid()) then
+    raise exception 'NOT_MEMBER';
+  end if;
+  select invite_code into code from meetups where id = p_id;
+  while code is null loop
+    code := upper(substr(md5(random()::text || clock_timestamp()::text), 1, 10));
+    begin
+      update meetups set invite_code = code where id = p_id;
+    exception when unique_violation then
+      code := null;
+    end;
+  end loop;
+  return code;
+end $$;
+
+-- 打開飯局邀請連結：等於收到邀請並接受
+create or replace function join_by_invite_code(p_code text) returns json
+language plpgsql security definer set search_path = public as $$
+declare m meetups%rowtype; r json;
+begin
+  select * into m from meetups where invite_code = upper(trim(coalesce(p_code, ''))) and circle_id = my_circle();
+  if m.id is null then return json_build_object('ok', false, 'reason', '這個飯局連結無效'); end if;
+  if is_blocked_between(auth.uid(), m.host_id) then
+    return json_build_object('ok', false, 'reason', '無法加入這個飯局');
+  end if;
+  insert into meetup_invites (meetup_id, user_id, invited_by) values (m.id, auth.uid(), m.host_id)
+  on conflict (meetup_id, user_id) do update set status = 'invited', responded_at = null
+    where meetup_invites.status <> 'accepted';
+  r := join_meetup(m.id);
+  return (r::jsonb || jsonb_build_object('id', m.id, 'name', m.restaurant_name))::json;
+end $$;
+
+-- 我的行程：我主揪的、我加入的、邀請我還沒回覆的（還沒結束的，含剛被取消的）
+create or replace function my_schedule()
+returns table (id bigint, kind text, restaurant_id text, restaurant_name text, area text,
+               starts_at timestamptz, expires_at timestamptz, capacity int, theme text,
+               host_id uuid, host_name text, visibility text, status text, my_role text,
+               member_names text[], invited_count int, declined_count int)
+language sql stable security definer set search_path = public as $$
+  select m.id, m.kind, m.restaurant_id, m.restaurant_name, m.area, m.starts_at, m.expires_at,
+         m.capacity, m.theme, m.host_id, h.display_name, m.visibility, m.status,
+         case when m.host_id = auth.uid() then 'host'
+              when exists (select 1 from meetup_members mm where mm.meetup_id = m.id and mm.user_id = auth.uid())
+                then 'joined'
+              else 'invited' end,
+         (select array_agg(p.display_name order by mm.joined_at) from meetup_members mm
+            join profiles p on p.id = mm.user_id where mm.meetup_id = m.id),
+         (select count(*)::int from meetup_invites i where i.meetup_id = m.id and i.status = 'invited'),
+         (select count(*)::int from meetup_invites i where i.meetup_id = m.id and i.status = 'declined')
+  from meetups m join profiles h on h.id = m.host_id
+  where m.circle_id = my_circle() and m.expires_at > now()
+    and (exists (select 1 from meetup_members mm where mm.meetup_id = m.id and mm.user_id = auth.uid())
+         or exists (select 1 from meetup_invites i where i.meetup_id = m.id and i.user_id = auth.uid()
+                    and i.status = 'invited' and m.status = 'open'))
+  order by m.starts_at;
+$$;
+
+-- 誰被邀請、回覆了沒（主揪和成員看得到）
+create or replace function meetup_invites_of(p_id bigint)
+returns table (user_id uuid, display_name text, status text)
+language sql stable security definer set search_path = public as $$
+  select p.id, p.display_name, i.status
+  from meetup_invites i join profiles p on p.id = i.user_id
+  where i.meetup_id = p_id
+    and exists (select 1 from meetup_members me where me.meetup_id = p_id and me.user_id = auth.uid())
+  order by i.status, i.created_at;
 $$;
 
 -- ============ 檢舉與封鎖 ============
@@ -560,11 +706,12 @@ begin
     'me()', 'setup_profile(text, text)', 'set_title(text, text)', 'delete_my_data()',
     'boost(text, text, text)', 'my_boosts_today()', 'leaderboard(int, int)',
     'share_post(text, text, text, text, text[], text)', 'toggle_cheer(bigint)',
-    'feed(int, bigint)', 'create_meetup(text, text, text, timestamptz, int, text, boolean, boolean)',
+    'feed(int, bigint)', 'create_meetup(text, text, text, timestamptz, int, text, boolean, boolean, boolean)',
     'join_meetup(bigint)', 'leave_meetup(bigint)', 'open_meetups()', 'meetup_members_of(bigint)',
     'report(text, text, text)', 'block_user(uuid)', 'my_friend_code()', 'add_friend_by_code(text)',
     'request_friend(uuid)', 'friend_requests_to_me()', 'respond_friend(uuid, boolean)', 'my_friends()',
-    'remove_friend(uuid)'] loop
+    'remove_friend(uuid)', 'invite_friends(bigint, uuid[])', 'respond_invite(bigint, boolean)',
+    'meetup_invite_code(bigint)', 'join_by_invite_code(text)', 'my_schedule()', 'meetup_invites_of(bigint)'] loop
     execute format('revoke all on function %s from public, anon', f);
     execute format('grant execute on function %s to authenticated', f);
   end loop;

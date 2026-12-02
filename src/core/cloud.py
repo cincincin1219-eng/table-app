@@ -30,6 +30,9 @@ FRIENDLY = {
     "BAD_TIME": "時間要在現在到 14 天內",
     "BAD_PHOTO_PATH": "照片上傳失敗，請再試一次",
     "NOT_FOUND": "找不到這筆資料，可能已經被刪除",
+    "NOT_HOST": "只有主揪可以邀請",
+    "NOT_MEMBER": "加入飯局後才能分享邀請連結",
+    "MEETUP_CLOSED": "這個飯局已經結束了",
     "rate limit": "寄太多次了，請過幾分鐘再試",
     "Token has expired or is invalid": "驗證碼錯誤或已過期",
     "otp_expired": "驗證碼錯誤或已過期",
@@ -270,11 +273,12 @@ class Cloud:
         return await self.rpc("feed", p_limit=limit) or []
 
     async def create_meetup(self, rid: str, name: str, area: str, starts_at: datetime | None,
-                            capacity: int, theme: str, radar: bool, friends_only: bool = False) -> int:
+                            capacity: int, theme: str, radar: bool, friends_only: bool = False,
+                            private: bool = False) -> int:
         return await self.rpc("create_meetup", p_restaurant_id=rid, p_name=name, p_area=area,
                               p_starts_at=from_taipei(starts_at) if starts_at else None,
                               p_capacity=capacity, p_theme=theme, p_radar=radar,
-                              p_friends_only=friends_only)
+                              p_friends_only=friends_only, p_private=private)
 
     async def join_meetup(self, meetup_id: int) -> tuple[bool, str]:
         res = await self.rpc("join_meetup", p_id=meetup_id) or {}
@@ -319,3 +323,25 @@ class Cloud:
 
     async def remove_friend(self, user_id: str):
         return await self.rpc("remove_friend", p_user=user_id)
+
+    # ---- 飯局邀請與行程 ----
+    async def invite_friends(self, meetup_id: int, user_ids: list[str]) -> int:
+        return int(await self.rpc("invite_friends", p_id=meetup_id, p_users=list(user_ids)) or 0)
+
+    async def respond_invite(self, meetup_id: int, accept: bool) -> tuple[bool, str]:
+        res = await self.rpc("respond_invite", p_id=meetup_id, p_accept=accept) or {}
+        return bool(res.get("ok")), res.get("reason", "")
+
+    async def meetup_invite_code(self, meetup_id: int) -> str:
+        return await self.rpc("meetup_invite_code", p_id=meetup_id) or ""
+
+    async def join_by_invite_code(self, code: str) -> tuple[bool, str, int | None, str]:
+        """回傳（成功？、原因、飯局編號、店名）。"""
+        res = await self.rpc("join_by_invite_code", p_code=code) or {}
+        return bool(res.get("ok")), res.get("reason", ""), res.get("id"), res.get("name", "")
+
+    async def my_schedule(self) -> list[dict]:
+        return await self.rpc("my_schedule") or []
+
+    async def meetup_invites(self, meetup_id: int) -> list[dict]:
+        return await self.rpc("meetup_invites_of", p_id=meetup_id) or []

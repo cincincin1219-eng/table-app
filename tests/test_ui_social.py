@@ -250,3 +250,62 @@ def test_friend_link_and_friends_only_meetup():
         assert "安安" in all_text(page)
 
     asyncio.run(scenario())
+
+
+def test_private_meetup_invite_schedule_and_link():
+    """私人飯局：點名邀請 → 對方在「我的行程」接受；飯局連結讓不是好友的人也能加入。"""
+    cloud = FakeCloud()
+
+    async def scenario():
+        # 小魚先取暱稱，把好友連結給安安
+        page = await open_app(cloud)
+        await join(page, "小魚", "資工系")
+        yu_code = await cloud.my_friend_code()
+        yu_session = cloud.dump_session()
+
+        page = await open_app(cloud, route=f"/friend/{yu_code}")
+        await type_into(page, "暱稱（20 字內）", "安安")
+        await click(page, "加入")
+        an_session = cloud.dump_session()
+
+        # 安安開私人飯局，點名邀請小魚
+        await click(page, "飯局")
+        await click(page, "開一個飯局")
+        await type_into(page, "店名，從清單裡選一家", "築本屋")
+        await click(page, "私人")
+        assert any("點名邀請" in t for t in all_text(page))
+        await click(page, "小魚")
+        await click(page, "我同意飯局公約")
+        await click(page, "開團")
+        assert any("已邀請 1 位好友" in t for t in toasts(page))
+        assert any(t.startswith("我的行程") for t in all_text(page))
+        assert "築本屋" in all_text(page) and any("你是主揪" in t for t in all_text(page))
+        mid = next(iter(cloud.meetups))
+        code = await cloud.meetup_invite_code(mid)
+
+        # 小魚：我的行程有邀請卡 → 接受
+        page = await open_app(cloud, yu_session)
+        await click(page, "飯局")
+        assert any("1 個邀請" in t for t in all_text(page))
+        await click(page, "我的行程（1 個邀請）")
+        assert any("安安 邀請你" in t for t in all_text(page))
+        await click(page, "看邀請")
+        await click(page, "接受邀請")
+        await click(page, "我同意")                    # 第一次參加飯局要先同意公約
+        assert any("接受了" in t for t in toasts(page))
+
+        # 不是好友的 Leo 用飯局連結加入
+        page = await open_app(cloud, route=f"/meet/{code}")
+        await type_into(page, "暱稱（20 字內）", "Leo")
+        await click(page, "加入")
+        await click(page, "我同意")
+        assert any("加入了 築本屋 的飯局" in t for t in toasts(page))
+
+        # 安安的行程：3 人、有「加入行事曆」
+        page = await open_app(cloud, an_session)
+        await click(page, "飯局")
+        await click(page, "我的行程")
+        assert any("3/4 人" in t for t in all_text(page))
+        assert "加入行事曆" in all_text(page)
+
+    asyncio.run(scenario())

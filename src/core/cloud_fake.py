@@ -33,6 +33,7 @@ class FakeCloud:
         self.friends: set[frozenset] = set()
         self.friend_reqs: set[tuple[str, str]] = set()      # (from, to)
         self.friend_codes: dict[str, str] = {}               # user id → code
+        self.invites: dict[tuple[int, str], str] = {}        # (飯局, user) → invited/accepted/declined
         self._ids = itertools.count(1)
 
     # ---------- 帳號 ----------
@@ -197,7 +198,8 @@ class FakeCloud:
                 "expires_at": from_taipei(m["expires_at"]), "capacity": m["capacity"], "theme": m["theme"],
                 "status": m["status"], "count": len(m["members"]), "joined": self.user_id in m["members"]}
 
-    async def create_meetup(self, rid, name, area, starts_at, capacity, theme, radar, friends_only=False):
+    async def create_meetup(self, rid, name, area, starts_at, capacity, theme, radar, friends_only=False,
+                            private=False):
         self._profile()
         now = self._now()
         if sum(1 for m in self.meetups.values() if m["host"] == self.user_id and m["status"] == "open"
@@ -215,8 +217,8 @@ class FakeCloud:
         self.meetups[mid] = {"id": mid, "host": self.user_id, "kind": "radar" if radar else "meal",
                              "rid": rid, "name": name, "area": area, "starts_at": s, "expires_at": e,
                              "capacity": capacity, "theme": theme, "status": "open", "members": [self.user_id],
-                             "friends_only": friends_only}
-        if not friends_only:                                 # 好友限定的飯局不上校園動態
+                             "friends_only": friends_only and not private, "private": private, "code": None}
+        if not (friends_only or private):                    # 好友／私人飯局不上校園動態
             self._act("radar" if radar else "meetup", rid, name, area, mid, theme)
         return mid
 
@@ -231,11 +233,16 @@ class FakeCloud:
             return False, "無法加入這個飯局"
         if self.user_id in m["members"]:
             return True, ""
-        if m.get("friends_only") and not self._are_friends(self.user_id, m["host"]):
+        invited = (meetup_id, self.user_id) in self.invites
+        if m.get("friends_only") and not self._are_friends(self.user_id, m["host"]) and not invited:
             return False, "這是好友限定的飯局"
+        if m.get("private") and not invited:
+            return False, "這是私人飯局，要收到邀請才能加入"
         if len(m["members"]) >= m["capacity"]:
             return False, "人數已滿"
         m["members"].append(self.user_id)
+        if invited:
+            self.invites[(meetup_id, self.user_id)] = "accepted"
         return True, ""
 
     async def leave_meetup(self, meetup_id):
@@ -244,6 +251,8 @@ class FakeCloud:
             m["status"] = "cancelled"
         elif self.user_id in m["members"]:
             m["members"].remove(self.user_id)
+            if (meetup_id, self.user_id) in self.invites:
+                self.invites[(meetup_id, self.user_id)] = "declined"
 
     async def open_meetups(self):
         me = self.user_id
@@ -253,9 +262,10 @@ class FakeCloud:
         for m in sorted(self.meetups.values(), key=lambda m: (m["kind"] != "radar", m["starts_at"])):
             if m["status"] != "open" or m["expires_at"] <= self._now() or self._blocked(me, m["host"]):
                 continue
-            if m.get("friends_only") and m["host"] != me and me not in m["members"] \
-                    and not self._are_friends(me, m["host"]):
-                continue
+            inv = self.invites.get((m["id"], me))
+            if m["host"] != me and me not in m["members"] and inv not in ("invited", "accepted"):
+                if m.get("private") or (m.get("friends_only") and not self._are_friends(me, m["host"])):
+                    continue
             others = [u for u in m["members"] if u != me]
             shared = sorted({mine_boosts[b["rid"]] for b in self.boosts if b["user"] in others and b["rid"] in mine_boosts})[:3]
             profiles = {u["id"]: u["profile"] for u in self.users.values() if u["profile"]}
@@ -267,7 +277,8 @@ class FakeCloud:
                         "mine": m["host"] == me, "shared_places": shared,
                         "same_dept": sum(1 for u in others if my_dept and profiles[u]["dept"] == my_dept),
                         "friends_only": bool(m.get("friends_only")),
-                        "host_is_friend": self._are_friends(me, m["host"])})
+                        "host_is_friend": self._are_friends(me, m["host"]),
+                        "is_private": bool(m.get("private")), "invited": inv == "invited"})
         return out
 
     async def meetup_members(self, meetup_id):
@@ -357,3 +368,81 @@ class FakeCloud:
 
     async def remove_friend(self, user_id):
         self.friends.discard(frozenset((self.user_id, user_id)))
+
+    # ---------- 飯局邀請與行程（規則和 schema.sql 一樣） ----------
+    async def invite_friends(self, meetup_id, user_ids):
+        m = self.meetups.get(meetup_id)
+        if not m or m["host"] != self.user_id:
+            raise CloudError("只有主揪可以邀請")
+        if m["status"] != "open" or m["expires_at"] <= self._now():
+            raise CloudError("這個飯局已經結束了")
+        n = 0
+        for u in user_ids:
+            if u == self.user_id or not self._are_friends(self.user_id, u) or self._blocked(self.user_id, u) \
+                    or u in m["members"]:
+                continue
+            self.invites[(meetup_id, u)] = "invited"
+            n += 1
+        return n
+
+    async def respond_invite(self, meetup_id, accept):
+        if (meetup_id, self.user_id) not in self.invites:
+            return False, "找不到這份邀請"
+        if accept:
+            return await self.join_meetup(meetup_id)
+        self.invites[(meetup_id, self.user_id)] = "declined"
+        m = self.meetups[meetup_id]
+        if self.user_id in m["members"] and m["host"] != self.user_id:
+            m["members"].remove(self.user_id)
+        return True, "已婉拒"
+
+    async def meetup_invite_code(self, meetup_id):
+        m = self.meetups[meetup_id]
+        if self.user_id not in m["members"]:
+            raise CloudError("加入飯局後才能分享邀請連結")
+        if not m["code"]:
+            m["code"] = f"M{meetup_id:09d}"
+        return m["code"]
+
+    async def join_by_invite_code(self, code):
+        self._profile()
+        m = next((x for x in self.meetups.values() if x["code"] and x["code"] == (code or "").strip().upper()), None)
+        if not m:
+            return False, "這個飯局連結無效", None, ""
+        if self._blocked(self.user_id, m["host"]):
+            return False, "無法加入這個飯局", m["id"], m["name"]
+        if self.invites.get((m["id"], self.user_id)) != "accepted":
+            self.invites[(m["id"], self.user_id)] = "invited"
+        ok, reason = await self.join_meetup(m["id"])
+        return ok, reason, m["id"], m["name"]
+
+    async def my_schedule(self):
+        me, now, out = self.user_id, self._now(), []
+        for m in sorted(self.meetups.values(), key=lambda m: m["starts_at"]):
+            if m["expires_at"] <= now:
+                continue
+            inv = self.invites.get((m["id"], me))
+            if me in m["members"]:
+                role = "host" if m["host"] == me else "joined"
+            elif inv == "invited" and m["status"] == "open":
+                role = "invited"
+            else:
+                continue
+            states = [st for (mid, _), st in self.invites.items() if mid == m["id"]]
+            out.append({"id": m["id"], "kind": m["kind"], "restaurant_id": m["rid"], "restaurant_name": m["name"],
+                        "area": m["area"], "starts_at": from_taipei(m["starts_at"]),
+                        "expires_at": from_taipei(m["expires_at"]), "capacity": m["capacity"], "theme": m["theme"],
+                        "host_id": m["host"], "host_name": self._name(m["host"]),
+                        "visibility": "private" if m.get("private") else "friends" if m.get("friends_only") else "public",
+                        "status": m["status"], "my_role": role,
+                        "member_names": [self._name(u) for u in m["members"]],
+                        "invited_count": states.count("invited"), "declined_count": states.count("declined")})
+        return out
+
+    async def meetup_invites(self, meetup_id):
+        m = self.meetups[meetup_id]
+        if self.user_id not in m["members"]:
+            return []
+        rows = [{"user_id": u, "display_name": self._name(u), "status": st}
+                for (mid, u), st in self.invites.items() if mid == meetup_id]
+        return sorted(rows, key=lambda r: r["status"])

@@ -164,3 +164,40 @@ def test_friend_request_only_after_eating_together(db):
     assert as_user(db["max"], "select count(*) from friend_requests_to_me();") == "0"
     as_user(db["max"], f"select block_user('{db['leo']}');")                          # 封鎖 = 解除好友
     assert as_user(db["leo"], "select count(*) from my_friends();") == "0"
+
+
+def test_private_meetup_invites_and_schedule(db):
+    host, yu, max_, leo = new_user("主揪"), new_user("小魚"), new_user("Max"), new_user("Leo")
+    code = as_user(host, "select my_friend_code();")
+    as_user(yu, f"select add_friend_by_code('{code}');")
+    as_user(max_, f"select add_friend_by_code('{code}');")
+    mid = as_user(host, "select create_meetup('osm9', '小飯館兒', '公館', now() + interval '1 day', 4, '', false, false, true);")
+
+    # 私人飯局：沒被邀請的好友也看不到、加不進去
+    assert as_user(yu, f"select count(*) from open_meetups() where id = {mid};") == "0"
+    assert "私人飯局" in as_user(yu, f"select join_meetup({mid})->>'reason';")
+    # 點名邀請：只能邀好友（Leo 不是好友，不算）
+    assert as_user(host, f"select invite_friends({mid}, array['{yu}', '{max_}', '{leo}']::uuid[]);") == "2"
+    assert as_user(yu, f"select my_role from my_schedule() where id = {mid};") == "invited"
+    assert as_user(yu, f"select invited from open_meetups() where id = {mid};") == "t"
+    assert as_user(yu, f"select respond_invite({mid}, true)->>'ok';") == "true"
+    assert as_user(yu, f"select my_role from my_schedule() where id = {mid};") == "joined"
+    assert as_user(max_, f"select respond_invite({mid}, false)->>'reason';") == "已婉拒"
+    assert as_user(max_, f"select count(*) from my_schedule() where id = {mid};") == "0"
+    row = as_user(host, f"select my_role, invited_count, declined_count, array_length(member_names, 1) from my_schedule() where id = {mid};")
+    assert row == "host|0|1|2"
+    statuses = as_user(host, f"select string_agg(display_name || ':' || status, ',' order by display_name) from meetup_invites_of({mid});")
+    assert statuses == "Max:declined,小魚:accepted"
+
+    # 邀請連結：不是好友的 Leo 也能用連結加入
+    link = as_user(yu, f"select meetup_invite_code({mid});")
+    assert len(link) == 10
+    out = as_user(leo, f"select join_by_invite_code('{link.lower()}')::text;")
+    assert '"ok": true' in out and "小飯館兒" in out
+    assert as_user(leo, f"select my_role from my_schedule() where id = {mid};") == "joined"
+    assert as_user(leo, "select join_by_invite_code('XXXXXXXXXX')->>'reason';") == "這個飯局連結無效"
+    # 不上校園動態
+    assert as_user(leo, f"select count(*) from feed(50) where ref_id = {mid};") == "0"
+    # 主揪取消 → 行程裡顯示已取消
+    as_user(host, f"select leave_meetup({mid});")
+    assert as_user(yu, f"select status from my_schedule() where id = {mid};") == "cancelled"
