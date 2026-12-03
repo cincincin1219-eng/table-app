@@ -247,3 +247,39 @@ def test_fake_cloud_private_meetups_and_schedule():
         assert {r["status"] for r in await fc.meetup_invites(mid)} == {"accepted"}
 
     run(scenario())
+
+
+def test_fake_cloud_profiles():
+    now = datetime(2026, 12, 2, 12, 0)
+    fc = FakeCloud(now=lambda: now)
+
+    async def login(email, name):
+        fc.sign_out()
+        await fc.send_code(email)
+        await fc.verify_code(email, "123456")
+        if not await fc.me():
+            await fc.setup_profile(name, "")
+        return fc.user_id
+
+    async def scenario():
+        a = await login("q1@ntu.edu.tw", "阿明")
+        assert (await fc.me())["profile_visibility"] == "public"           # 預設全校看得到
+        await fc.set_profile_visibility("friends")
+        code = await fc.my_friend_code()
+        await fc.share_post("osm1", "築本屋", "公館", "好吃", ["一人食", "自訂"], f"{a}/1.jpg", [f"{a}/2.jpg"], 160, 6)
+        b = await login("q2@ntu.edu.tw", "阿華")
+        await fc.share_post("osm1", "築本屋", "公館", "", [], "")
+        assert (await fc.profile_of(a))["ok"] is False                    # 只給好友
+        await fc.add_friend_by_code(code)
+        prof = await fc.profile_of(a)
+        assert prof["ok"] and prof["similarity"] == 100 and prof["common_places"] == ["築本屋"]
+        rows = await fc.profile_posts(a, 2026, 12)
+        assert rows[0]["extra_photos"] == [f"{a}/2.jpg"] and rows[0]["price"] == 160
+        await login("q3@ntu.edu.tw", "路人")
+        assert await fc.profile_posts(a, 2026, 12) == []
+        await login("q1@ntu.edu.tw", "阿明")
+        await fc.set_profile_visibility("public")
+        await login("q3@ntu.edu.tw", "路人")
+        assert len(await fc.profile_posts(a, 2026, 12)) == 1
+
+    run(scenario())

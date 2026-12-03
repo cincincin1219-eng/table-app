@@ -33,6 +33,7 @@ FRIENDLY = {
     "NOT_HOST": "只有主揪可以邀請",
     "NOT_MEMBER": "加入飯局後才能分享邀請連結",
     "MEETUP_CLOSED": "這個飯局已經結束了",
+    "BAD_VALUE": "設定值不正確",
     "rate limit": "寄太多次了，請過幾分鐘再試",
     "Token has expired or is invalid": "驗證碼錯誤或已過期",
     "otp_expired": "驗證碼錯誤或已過期",
@@ -262,9 +263,11 @@ class Cloud:
     async def leaderboard(self, days: int = 7, limit: int = 20) -> list[dict]:
         return await self.rpc("leaderboard", p_days=days, p_limit=limit) or []
 
-    async def share_post(self, rid: str, name: str, area: str, note: str, tags: list[str], photo_path: str) -> int:
+    async def share_post(self, rid: str, name: str, area: str, note: str, tags: list[str], photo_path: str,
+                         extra_photos: list[str] | None = None, price: int = 0, walk: int = 0) -> int:
         return await self.rpc("share_post", p_restaurant_id=rid, p_name=name, p_area=area, p_note=note,
-                              p_tags=list(tags), p_photo=photo_path)
+                              p_tags=list(tags), p_photo=photo_path, p_extra_photos=list(extra_photos or []),
+                              p_price=int(price or 0), p_walk=int(walk or 0))
 
     async def toggle_cheer(self, post_id: int) -> bool:
         return bool(await self.rpc("toggle_cheer", p_post=post_id))
@@ -345,3 +348,31 @@ class Cloud:
 
     async def meetup_invites(self, meetup_id: int) -> list[dict]:
         return await self.rpc("meetup_invites_of", p_id=meetup_id) or []
+
+    # ---- 個人頁 ----
+    async def set_profile_visibility(self, value: str):
+        return await self.rpc("set_profile_visibility", p_value=value)
+
+    async def profile_of(self, user_id: str) -> dict:
+        return await self.rpc("profile_of", p_user=user_id) or {}
+
+    async def profile_posts(self, user_id: str, year: int, month: int) -> list[dict]:
+        return await self.rpc("profile_posts", p_user=user_id, p_year=year, p_month=month) or []
+
+    async def fetch_bytes(self, url: str) -> bytes | None:
+        """下載公開的照片（給別人的個人頁排飯 Dump 用）。"""
+        if not url:
+            return None
+        try:
+            try:
+                from pyodide.http import pyfetch  # type: ignore      # 網頁版
+            except ImportError:
+                pyfetch = None
+            if pyfetch is not None:
+                resp = await pyfetch(url)
+                return await resp.bytes() if resp.ok else None
+            import urllib.request
+            with urllib.request.urlopen(url, timeout=15) as r:      # noqa: S310（只抓自己的 Supabase 網址）
+                return r.read()
+        except Exception:
+            return None

@@ -103,7 +103,10 @@ class FakeCloud:
         u = self._user()
         if not name.strip():
             raise CloudError("取一個暱稱吧")
-        u["profile"] = {"id": u["id"], "display_name": name.strip(), "dept": dept.strip(), "title": "", "tribe": ""}
+        old = u["profile"] or {}
+        u["profile"] = {"id": u["id"], "display_name": name.strip(), "dept": dept.strip(),
+                        "title": old.get("title", ""), "tribe": old.get("tribe", ""),
+                        "profile_visibility": old.get("profile_visibility", "public")}
         return await self.me()
 
     async def set_title(self, title, tribe):
@@ -154,10 +157,15 @@ class FakeCloud:
         self.uploads[path] = data
         return path
 
-    async def share_post(self, rid, name, area, note, tags, photo_path):
+    async def share_post(self, rid, name, area, note, tags, photo_path, extra_photos=None, price=0, walk=0):
         self._profile()
+        for x in [photo_path, *(extra_photos or [])]:
+            if x and x.split("/")[0] != self.user_id:
+                raise CloudError("照片上傳失敗，請再試一次")
         pid = next(self._ids)
-        self.posts[pid] = {"user": self.user_id, "note": note, "tags": list(tags)[:4], "photo": photo_path}
+        self.posts[pid] = {"user": self.user_id, "note": note, "tags": list(tags)[:6], "photo": photo_path,
+                           "extra": list(extra_photos or [])[:4], "price": price, "walk": walk,
+                           "rid": rid, "name": name, "area": area, "at": self._now()}
         self._act("post", rid, name, area, pid)
         return pid
 
@@ -187,7 +195,8 @@ class FakeCloud:
                             tags=(post or {}).get("tags", []), photo_path=(post or {}).get("photo", ""),
                             cheered=(a["ref_id"], me) in self.cheers if post else False,
                             cheer_names=[self._name(u) for (p, u) in self.cheers if p == a["ref_id"] and u != me][:2] if post else [],
-                            meetup=self._meetup_brief(m) if m else None, mine=a["actor_id"] == me))
+                            meetup=self._meetup_brief(m) if m else None, mine=a["actor_id"] == me,
+                            extra_photos=(post or {}).get("extra", [])))
             if len(out) >= limit:
                 break
         return out
@@ -446,3 +455,67 @@ class FakeCloud:
         rows = [{"user_id": u, "display_name": self._name(u), "status": st}
                 for (mid, u), st in self.invites.items() if mid == meetup_id]
         return sorted(rows, key=lambda r: r["status"])
+
+    # ---------- 個人頁（規則和 schema.sql 一樣） ----------
+    def _prof(self, uid):
+        return next((u["profile"] for u in self.users.values() if u["id"] == uid), None)
+
+    def _can_view(self, viewer, owner):
+        if viewer == owner:
+            return True
+        p = self._prof(owner)
+        if not p or self._blocked(viewer, owner):
+            return False
+        vis = p.get("profile_visibility", "public")
+        return vis == "public" or (vis == "friends" and self._are_friends(viewer, owner))
+
+    async def set_profile_visibility(self, value):
+        if value not in ("public", "friends", "private"):
+            raise CloudError("設定值不正確")
+        self._profile()["profile_visibility"] = value
+
+    def _places(self, uid):
+        return {p["rid"] for p in self.posts.values() if p["user"] == uid and p.get("rid")} | \
+               {b["rid"] for b in self.boosts if b["user"] == uid}
+
+    async def profile_of(self, user_id):
+        self._profile()
+        me, p = self.user_id, self._prof(user_id)
+        if not p:
+            return {"ok": False, "reason": "找不到這個人"}
+        if not self._can_view(me, user_id):
+            vis = p.get("profile_visibility", "public")
+            reason = (f"只有好友看得到 {p['display_name']} 的個人頁" if vis == "friends"
+                      else f"{p['display_name']} 的個人頁不公開")
+            return {"ok": False, "reason": reason, "name": p["display_name"],
+                    "is_friend": self._are_friends(me, user_id)}
+        mine, theirs = self._places(me), self._places(user_id)
+        common = mine & theirs
+        sim = None if user_id == me or not (mine | theirs) else round(100 * len(common) / len(mine | theirs))
+        posts = [x for x in self.posts.values() if x["user"] == user_id]
+        counts = {}
+        for x in posts:
+            if x.get("rid"):
+                counts.setdefault(x["rid"], [x["name"], 0])[1] += 1
+        top = sorted(counts.items(), key=lambda kv: -kv[1][1])[:3]
+        return {"ok": True, "user_id": user_id, "name": p["display_name"], "dept": p["dept"], "title": p["title"],
+                "tribe": p["tribe"], "visibility": p.get("profile_visibility", "public"), "is_me": user_id == me,
+                "is_friend": self._are_friends(me, user_id), "similarity": sim,
+                "common_places": sorted({x["name"] for x in posts if x.get("rid") in common})[:3],
+                "posts": len(posts),
+                "top_places": [{"restaurant_id": rid, "name": v[0], "count": v[1]} for rid, v in top]}
+
+    async def profile_posts(self, user_id, year, month):
+        if not self._can_view(self.user_id, user_id):
+            return []
+        rows = []
+        for pid, x in sorted(self.posts.items()):
+            if x["user"] == user_id and x["at"].year == year and x["at"].month == month:
+                rows.append({"id": pid, "restaurant_id": x["rid"], "restaurant_name": x["name"], "area": x["area"],
+                             "note": x["note"], "tags": x["tags"], "photo_path": x["photo"],
+                             "extra_photos": x["extra"], "price": x["price"], "walk_minutes": x["walk"],
+                             "created_at": from_taipei(x["at"])})
+        return rows
+
+    async def fetch_bytes(self, url):
+        return None

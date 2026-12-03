@@ -150,6 +150,23 @@ alter table meetups add constraint meetups_visibility_check check (visibility in
 -- 私人飯局的邀請連結代碼
 alter table meetups add column if not exists invite_code text unique;
 
+-- 個人頁（V1.2）：誰看得到、每則食記可以有多張照片與花費
+alter table profiles add column if not exists profile_visibility text not null default 'public'
+  check (profile_visibility in ('public', 'friends', 'private'));
+-- V1.3：個人頁預設改成「全校同學」看得到（像 IG）。舊版預設是只給好友，第一次升級時把大家一起改過來，
+-- 之後重跑這段不會再動到任何人自己選的設定
+do $$
+begin
+  if exists (select 1 from information_schema.columns where table_name = 'profiles'
+             and column_name = 'profile_visibility' and column_default like '%friends%') then
+    update profiles set profile_visibility = 'public' where profile_visibility = 'friends';
+    alter table profiles alter column profile_visibility set default 'public';
+  end if;
+end $$;
+alter table posts add column if not exists extra_photos text[] not null default '{}';
+alter table posts add column if not exists price int not null default 0;
+alter table posts add column if not exists walk_minutes int not null default 0;
+
 -- 飯局邀請（點名邀請好友，對方接受／婉拒）
 create table if not exists meetup_invites (
   meetup_id    bigint not null references meetups(id) on delete cascade,
@@ -206,6 +223,16 @@ language sql stable security definer set search_path = public as $$
   select exists (select 1 from friendships where a = least(x, y) and b = greatest(x, y));
 $$;
 
+create or replace function can_view_profile(viewer uuid, owner uuid) returns boolean
+language sql stable security definer set search_path = public as $$
+  select viewer = owner or (
+    not is_blocked_between(viewer, owner)
+    and exists (select 1 from profiles o join profiles v on v.circle_id = o.circle_id
+                where o.id = owner and v.id = viewer
+                  and (o.profile_visibility = 'public'
+                       or (o.profile_visibility = 'friends' and are_friends(viewer, owner)))));
+$$;
+
 create or replace function make_friends(x uuid, y uuid) returns void
 language sql security definer set search_path = public as $$
   insert into friendships (a, b) values (least(x, y), greatest(x, y)) on conflict do nothing;
@@ -216,7 +243,8 @@ $$;
 create or replace function me() returns json
 language sql stable security definer set search_path = public as $$
   select json_build_object('id', p.id, 'display_name', p.display_name, 'dept', p.dept,
-                           'title', p.title, 'tribe', p.tribe, 'circle', c.name)
+                           'title', p.title, 'tribe', p.tribe, 'circle', c.name,
+                           'profile_visibility', p.profile_visibility)
   from profiles p join circles c on c.id = p.circle_id where p.id = auth.uid();
 $$;
 
@@ -286,17 +314,25 @@ language sql stable security definer set search_path = public as $$
 $$;
 
 -- ============ 食記分享與同感 ============
+drop function if exists share_post(text, text, text, text, text[], text);
 create or replace function share_post(p_restaurant_id text, p_name text, p_area text, p_note text,
-                                      p_tags text[] default '{}', p_photo text default '') returns bigint
+                                      p_tags text[] default '{}', p_photo text default '',
+                                      p_extra_photos text[] default '{}', p_price int default 0,
+                                      p_walk int default 0) returns bigint
 language plpgsql security definer set search_path = public as $$
-declare c int := my_circle(); pid bigint;
+declare c int := my_circle(); pid bigint; x text;
 begin
-  if p_photo <> '' and split_part(p_photo, '/', 1) <> auth.uid()::text then
-    raise exception 'BAD_PHOTO_PATH';
-  end if;
-  insert into posts (circle_id, user_id, restaurant_id, restaurant_name, area, note, tags, photo_path)
+  foreach x in array (array[coalesce(p_photo, '')] || coalesce(p_extra_photos, '{}')) loop
+    if x <> '' and split_part(x, '/', 1) <> auth.uid()::text then
+      raise exception 'BAD_PHOTO_PATH';
+    end if;
+  end loop;
+  insert into posts (circle_id, user_id, restaurant_id, restaurant_name, area, note, tags, photo_path,
+                     extra_photos, price, walk_minutes)
   values (c, auth.uid(), coalesce(p_restaurant_id, ''), p_name, coalesce(p_area, ''),
-          coalesce(p_note, ''), coalesce(p_tags[1:4], '{}'), coalesce(p_photo, ''))
+          coalesce(p_note, ''), coalesce(p_tags[1:6], '{}'), coalesce(p_photo, ''),
+          coalesce(p_extra_photos[1:4], '{}'), greatest(coalesce(p_price, 0), 0),
+          greatest(coalesce(p_walk, 0), 0))
   returning id into pid;
   insert into activities (circle_id, actor_id, verb, restaurant_id, restaurant_name, area, ref_id)
   values (c, auth.uid(), 'post', coalesce(p_restaurant_id, ''), p_name, coalesce(p_area, ''), pid);
@@ -317,11 +353,12 @@ begin
 end $$;
 
 -- ============ 動態流 ============
+drop function if exists feed(int, bigint);
 create or replace function feed(p_limit int default 40, p_before bigint default null)
 returns table (id bigint, verb text, created_at timestamptz, actor_id uuid, actor_name text,
                actor_dept text, actor_title text, restaurant_id text, restaurant_name text,
                area text, extra text, ref_id bigint, note text, tags text[], photo_path text,
-               cheered boolean, cheer_names text[], meetup json, mine boolean)
+               cheered boolean, cheer_names text[], meetup json, mine boolean, extra_photos text[])
 language sql stable security definer set search_path = public as $$
   select a.id, a.verb, a.created_at, a.actor_id, p.display_name, p.dept, p.title,
          a.restaurant_id, a.restaurant_name, a.area, a.extra, a.ref_id,
@@ -337,7 +374,8 @@ language sql stable security definer set search_path = public as $$
            'count', (select count(*) from meetup_members mm where mm.meetup_id = m.id),
            'joined', exists (select 1 from meetup_members mm where mm.meetup_id = m.id and mm.user_id = auth.uid()))
          end,
-         a.actor_id = auth.uid()
+         a.actor_id = auth.uid(),
+         coalesce(po.extra_photos, '{}')
   from activities a
   join profiles p on p.id = a.actor_id
   left join posts po on a.verb = 'post' and po.id = a.ref_id
@@ -480,6 +518,67 @@ language sql stable security definer set search_path = public as $$
   where mm.meetup_id = p_id
     and exists (select 1 from meetup_members me where me.meetup_id = p_id and me.user_id = auth.uid())
   order by mm.joined_at;
+$$;
+
+-- ============ 個人頁 ============
+create or replace function set_profile_visibility(p_value text) returns void
+language plpgsql security definer set search_path = public as $$
+begin
+  perform my_circle();
+  if p_value not in ('public', 'friends', 'private') then raise exception 'BAD_VALUE'; end if;
+  update profiles set profile_visibility = p_value where id = auth.uid();
+end $$;
+
+-- 個人頁上方：基本資料、口味相似度、愛店、總數
+create or replace function profile_of(p_user uuid) returns json
+language plpgsql stable security definer set search_path = public as $$
+declare o profiles%rowtype; me uuid := auth.uid(); mine text[]; theirs text[]; common text[]; sim int;
+begin
+  perform my_circle();
+  select * into o from profiles where id = p_user;
+  if o.id is null then return json_build_object('ok', false, 'reason', '找不到這個人'); end if;
+  if not can_view_profile(me, p_user) then
+    return json_build_object('ok', false, 'reason',
+      case when o.profile_visibility = 'friends' then '只有好友看得到 ' || o.display_name || ' 的個人頁'
+           else o.display_name || ' 的個人頁不公開' end,
+      'name', o.display_name, 'is_friend', are_friends(me, p_user));
+  end if;
+  select array_agg(distinct x) into mine from (
+    select restaurant_id x from posts where user_id = me and restaurant_id <> ''
+    union select restaurant_id from boosts where user_id = me) t;
+  select array_agg(distinct x) into theirs from (
+    select restaurant_id x from posts where user_id = p_user and restaurant_id <> ''
+    union select restaurant_id from boosts where user_id = p_user) t;
+  select array_agg(x) into common from unnest(coalesce(mine, '{}')) x where x = any(coalesce(theirs, '{}'));
+  sim := case when coalesce(cardinality(mine), 0) + coalesce(cardinality(theirs), 0) = 0 then null
+              else round(100.0 * coalesce(cardinality(common), 0)
+                         / (select count(distinct y) from unnest(coalesce(mine, '{}') || coalesce(theirs, '{}')) y)) end;
+  return json_build_object(
+    'ok', true, 'user_id', o.id, 'name', o.display_name, 'dept', o.dept, 'title', o.title, 'tribe', o.tribe,
+    'visibility', o.profile_visibility, 'is_me', o.id = me, 'is_friend', are_friends(me, p_user),
+    'similarity', case when o.id = me then null else sim end,
+    'common_places', coalesce((select array_agg(n) from (
+        select distinct on (restaurant_id) restaurant_name n from posts
+        where user_id = p_user and restaurant_id = any(coalesce(common, '{}')) limit 3) t), '{}'),
+    'posts', (select count(*) from posts where user_id = p_user),
+    'top_places', coalesce((select json_agg(json_build_object('restaurant_id', rid, 'name', n, 'count', k))
+        from (select restaurant_id rid, max(restaurant_name) n, count(*) k from posts
+              where user_id = p_user and restaurant_id <> '' group by restaurant_id
+              order by count(*) desc, max(created_at) desc limit 3) t), '[]'::json));
+end $$;
+
+-- 個人頁的某個月：那個月分享的每一餐（拿來排飯 Dump、算數據卡）
+create or replace function profile_posts(p_user uuid, p_year int, p_month int)
+returns table (id bigint, restaurant_id text, restaurant_name text, area text, note text, tags text[],
+               photo_path text, extra_photos text[], price int, walk_minutes int, created_at timestamptz)
+language sql stable security definer set search_path = public as $$
+  select po.id, po.restaurant_id, po.restaurant_name, po.area, po.note, po.tags, po.photo_path,
+         po.extra_photos, po.price, po.walk_minutes, po.created_at
+  from posts po
+  where po.user_id = p_user and can_view_profile(auth.uid(), p_user)
+    and po.created_at >= make_timestamptz(p_year, p_month, 1, 0, 0, 0, 'Asia/Taipei')
+    and po.created_at < make_timestamptz(p_year, p_month, 1, 0, 0, 0, 'Asia/Taipei') + interval '1 month'
+  order by po.created_at;
 $$;
 
 -- ============ 邀請與行程 ============
@@ -705,18 +804,19 @@ begin
   foreach f in array array[
     'me()', 'setup_profile(text, text)', 'set_title(text, text)', 'delete_my_data()',
     'boost(text, text, text)', 'my_boosts_today()', 'leaderboard(int, int)',
-    'share_post(text, text, text, text, text[], text)', 'toggle_cheer(bigint)',
+    'share_post(text, text, text, text, text[], text, text[], int, int)', 'toggle_cheer(bigint)',
     'feed(int, bigint)', 'create_meetup(text, text, text, timestamptz, int, text, boolean, boolean, boolean)',
     'join_meetup(bigint)', 'leave_meetup(bigint)', 'open_meetups()', 'meetup_members_of(bigint)',
     'report(text, text, text)', 'block_user(uuid)', 'my_friend_code()', 'add_friend_by_code(text)',
     'request_friend(uuid)', 'friend_requests_to_me()', 'respond_friend(uuid, boolean)', 'my_friends()',
     'remove_friend(uuid)', 'invite_friends(bigint, uuid[])', 'respond_invite(bigint, boolean)',
-    'meetup_invite_code(bigint)', 'join_by_invite_code(text)', 'my_schedule()', 'meetup_invites_of(bigint)'] loop
+    'meetup_invite_code(bigint)', 'join_by_invite_code(text)', 'my_schedule()', 'meetup_invites_of(bigint)',
+    'set_profile_visibility(text)', 'profile_of(uuid)', 'profile_posts(uuid, int, int)'] loop
     execute format('revoke all on function %s from public, anon', f);
     execute format('grant execute on function %s to authenticated', f);
   end loop;
   foreach f in array array['circle_for_email(text)', 'my_circle()', 'is_blocked_between(uuid, uuid)',
-                           'are_friends(uuid, uuid)', 'make_friends(uuid, uuid)'] loop
+                           'are_friends(uuid, uuid)', 'make_friends(uuid, uuid)', 'can_view_profile(uuid, uuid)'] loop
     execute format('revoke all on function %s from public, anon, authenticated', f);
   end loop;
 end $$;

@@ -35,7 +35,7 @@ from core.filters import crowd_hint, minutes_until_close, walking_minutes
 from core.models import DAYS, Query, Recommendation, Restaurant
 from core.recommend import explain_empty, recommend, surprise
 from core.qr import qr_png
-from core.social import QUIZ, icebreaker_cards, score_quiz
+from core.social import QUIZ, TRIBES, icebreaker_cards, score_quiz
 
 try:                                   # 回顧圖與照片縮圖需要 Pillow
     from core.recap import (ensure_serif_font, make_thumbnail, render_photo_dump, render_stats_card,
@@ -71,6 +71,8 @@ KEY_WISH = "ntu_meal.wishlist"
 KEY_CHEERS = "ntu_meal.cheers"
 KEY_SESSION = "table.session"
 KEY_PACT = "table.pact"
+KEY_TAGS = "ntu_meal.custom_tags"
+MAX_PHOTOS = 5          # 一餐最多幾張照片（雲端：1 張主圖＋4 張）
 WEEKDAYS = ["週一", "週二", "週三", "週四", "週五", "週六", "週日"]
 WEEKDAYS_EN = ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"]
 MONTHS_EN = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"]
@@ -245,6 +247,8 @@ class Store:
         self.prefs = ft.SharedPreferences()
         self.entries: list[journal.MealEntry] = []
         self.photos: dict[str, bytes] = {}
+        self.extras: dict[str, list[bytes]] = {}    # 第 2～5 張照片
+        self.custom_tags: list[str] = []
         self.wish: list[dict] = []          # [{"key","name","area","lat","lng"}]
         self.cheers: set[str] = set()
         self.pact = False                   # 是否同意過飯局公約
@@ -269,6 +273,17 @@ class Store:
                 self.photos[e.id] = base64.b64decode(b64)
             else:
                 e.has_photo = False
+            extras = []
+            for i in range(1, e.extra_photos + 1):
+                b64 = await self._get(f"{self.photo_key(e.id)}.{i}")
+                if b64:
+                    extras.append(base64.b64decode(b64))
+            if extras:
+                self.extras[e.id] = extras
+        try:
+            self.custom_tags = [t for t in json.loads(await self._get(KEY_TAGS) or "[]") if isinstance(t, str)]
+        except ValueError:
+            self.custom_tags = []
         try:
             self.wish = [w for w in json.loads(await self._get(KEY_WISH) or "[]") if isinstance(w, dict)]
         except ValueError:
@@ -301,8 +316,34 @@ class Store:
         entry.has_photo = True
         await self.save()
 
+    async def set_extra_photos(self, entry: journal.MealEntry, photos: list[bytes]):
+        """第 2～5 張照片（已經是縮圖）。"""
+        for i, data in enumerate(photos[:MAX_PHOTOS - 1], start=1):
+            await self.prefs.set(f"{self.photo_key(entry.id)}.{i}", base64.b64encode(data).decode())
+        self.extras[entry.id] = list(photos[:MAX_PHOTOS - 1])
+        entry.extra_photos = len(self.extras[entry.id])
+        await self.save()
+
+    def all_photos(self, entry_id: str) -> list[bytes]:
+        first = [self.photos[entry_id]] if entry_id in self.photos else []
+        return first + self.extras.get(entry_id, [])
+
+    async def add_custom_tag(self, tag: str):
+        if tag and tag not in self.custom_tags and tag not in PRESET_TAGS:
+            self.custom_tags.append(tag)
+            try:
+                await self.prefs.set(KEY_TAGS, json.dumps(self.custom_tags, ensure_ascii=False))
+            except Exception:
+                pass
+
     async def delete(self, entry: journal.MealEntry):
         self.entries = [e for e in self.entries if e.id != entry.id]
+        for i in range(1, entry.extra_photos + 1):
+            try:
+                await self.prefs.remove(f"{self.photo_key(entry.id)}.{i}")
+            except Exception:
+                pass
+        self.extras.pop(entry.id, None)
         if entry.id in self.photos:
             self.photos.pop(entry.id)
             try:
@@ -395,7 +436,7 @@ async def main(page: ft.Page, cloud=None):
 
     now0 = taipei_now()
     state = {
-        "tab": "feed", "overlay": None, "feed_scope": "campus" if cloud.enabled else "mine",
+        "tab": "feed", "overlay": None, "quiz_open": False, "boost_open": False, "feed_scope": "campus" if cloud.enabled else "mine",
         "profile": None, "feed": None, "meetups": None, "board": None, "board_days": 7, "boosted": set(),
         "origin": "lib", "area": "全部", "explore_limit": 20,
         "step": 1, "minutes": None, "budget": None, "party": None, "tags": set(), "allergens": set(),
@@ -464,10 +505,13 @@ async def main(page: ft.Page, cloud=None):
         )
 
     def chip(label: str, selected: bool, on_click):
+        # 不設 alignment：有 alignment 的 Container 會撐滿整行，換行的標籤就會變成一行一個
         return ft.Container(
-            height=36, border_radius=18, padding=pad(14, 0, 14, 0), alignment=ft.Alignment.CENTER,
+            height=36, border_radius=18, padding=pad(14, 0, 14, 0),
             bgcolor=COFFEE if selected else CARD, border=hairline(COFFEE if selected else LINE),
-            on_click=on_click, content=sans(label, 13, CARD if selected else INK),
+            on_click=on_click,
+            content=ft.Row([sans(label, 13, CARD if selected else INK)], tight=True,
+                           vertical_alignment=ft.CrossAxisAlignment.CENTER),
         )
 
     def section_label(en: str, zh: str):
@@ -609,7 +653,8 @@ async def main(page: ft.Page, cloud=None):
     def post_from_entry(e: journal.MealEntry) -> Post:
         return Post(
             id=e.id, author="你", initial="我", at=e.when, place=e.name, area=e.area, tags=list(e.tags),
-            note=e.note, photo=store.photos.get(e.id), price=e.price, party=e.party,
+            note=e.note, photo=store.photos.get(e.id), extra_photos=store.extras.get(e.id, []),
+            price=e.price, party=e.party,
             walk=e.walk_minutes, restaurant_id=e.restaurant_id, entry=e,
         )
 
@@ -621,15 +666,13 @@ async def main(page: ft.Page, cloud=None):
         if p.cloud_id is not None and not p.own:
             corner = ft.IconButton(icon=ft.Icons.MORE_HORIZ, icon_color=MUTED, icon_size=18, tooltip="檢舉或封鎖",
                                    on_click=lambda e: report_dialog("post", p.cloud_id, p.actor_id, p.author))
-        author_row = ft.Row(
-            spacing=10, vertical_alignment=ft.CrossAxisAlignment.CENTER,
-            controls=[
+        who = ft.Container(
+            expand=True, on_click=user_opener(p.actor_id, p.author) if p.actor_id else None,
+            content=ft.Row(spacing=10, vertical_alignment=ft.CrossAxisAlignment.CENTER, controls=[
                 avatar(p.initial, 28, "#E8E1D6" if (p.mine or p.own) else None),
                 ft.Column([sans(p.author, 13, weight=ft.FontWeight.W_500), sans(meta, 11, MUTED, spacing=0.4)],
-                          spacing=1, expand=True),
-                corner,
-            ],
-        )
+                          spacing=1, expand=True)]))
+        author_row = ft.Row(spacing=10, vertical_alignment=ft.CrossAxisAlignment.CENTER, controls=[who, corner])
         right = f"NT$ {p.price}" if p.price else (f"走 {p.walk} 分" if p.walk else "")
         text_block = [
             ft.Row([ft.Container(serif(p.place, 21, max_lines=1), expand=True), caps(right)],
@@ -732,18 +775,24 @@ async def main(page: ft.Page, cloud=None):
                     sans("當第一個分享的人吧：按下方的＋記一餐，或到探索幫愛店助力。", 14, BODY, height=1.7)]),
             ))
         else:
-            rows = []                                   # 助力、稱號這類短動態合成一個區塊，不佔太多版面
-            for a in state["feed"]:
-                item = cloud_feed_item(a, cw)
-                if a["verb"] == "post":
-                    if rows:
-                        cards.append(ft.Column(rows, spacing=0))
-                        rows = []
-                    cards.append(item)
-                else:
-                    rows.append(item)
-            if rows:
-                cards.append(ft.Column(rows, spacing=0))
+            # 測驗結果、助力不再一人一列：收成「派別統計」和「本週助力排行」兩張小卡，人再多也只佔幾列
+            week = [a for a in state["feed"] if (to_taipei(a["created_at"]) or now) >= now - timedelta(days=7)]
+            # 版面：上面是「摘要區」（助力排行 → 正在揪的飯局 → 吃貨派別），下面只放食記貼文
+            boosts = boost_ranking([a for a in week if a["verb"] == "boost"])
+            if boosts:
+                cards.append(boosts)
+            meets = [cloud_feed_item(a, cw) for a in state["feed"] if a["verb"] in ("meetup", "radar")]
+            if meets:
+                cards.append(summary_card("正在揪的飯局", [ft.Column(meets[:3], spacing=0)] + (
+                    [ft.Container(on_click=tab_handler("meet"),
+                                  content=sans(f"看全部 {len(meets)} 個飯局 ›", 12, MUTED))] if len(meets) > 3 else [])))
+            quiz = quiz_summary([a for a in week if a["verb"] == "title"])
+            if quiz:
+                cards.append(quiz)
+            posts = [cloud_feed_item(a, cw) for a in state["feed"] if a["verb"] == "post"]
+            if posts and len(cards) > 0:
+                cards.append(caps("最新食記", 11))
+            cards += posts
         cards.append(ft.Container(padding=pad(0, 0, 0, 8), alignment=ft.Alignment.CENTER,
                                   content=ft.Text("— 今天就到這裡 —", italic=True, size=15, color=MUTED,
                                                   font_family=logo_family)))
@@ -970,40 +1019,95 @@ async def main(page: ft.Page, cloud=None):
 
         photo_w = cw - PAD * 2
         photo_slot = ft.Container()
+        draft.setdefault("photos", [draft["photo"]] if draft.get("photo") else [])
+
+        def remove_photo(i):
+            def handler(e):
+                draft["photos"].pop(i)
+                paint_photo()
+                photo_slot.update()
+            return handler
 
         def paint_photo():
-            if draft["photo"]:
-                photo_slot.content = photo_box(draft["photo"], photo_w, 1.25, 16)
-            else:
+            photos = draft["photos"]
+            if not photos:
                 photo_slot.content = ft.Container(
                     width=photo_w, height=180, border_radius=16, bgcolor=EMPTY, alignment=ft.Alignment.CENTER,
+                    on_click=choose_photo,
                     content=ft.Column(horizontal_alignment=ft.CrossAxisAlignment.CENTER, spacing=8, tight=True,
                                       controls=[ft.Icon(ft.Icons.ADD_A_PHOTO_OUTLINED, size=26, color=MUTED),
-                                                sans("加一張照片（可略過）", 13, MUTED)]),
+                                                sans(f"加照片（最多 {MAX_PHOTOS} 張，可略過）", 13, MUTED)]),
                 )
+                return
+            tile = (photo_w - 16) / 3
+            tiles = []
+            for i, data in enumerate(photos):
+                tiles.append(ft.Stack(width=tile, height=tile, controls=[
+                    photo_box(data, tile, 1.0, 12),
+                    ft.Container(right=4, top=4, width=26, height=26, border_radius=13,
+                                 bgcolor=ft.Colors.with_opacity(0.55, INK), alignment=ft.Alignment.CENTER,
+                                 on_click=remove_photo(i), tooltip="拿掉這張",
+                                 content=ft.Icon(ft.Icons.CLOSE, size=15, color=BG)),
+                    *([ft.Container(left=6, bottom=6, padding=pad(8, 2, 8, 2), border_radius=8,
+                                    bgcolor=ft.Colors.with_opacity(0.55, INK), content=sans("封面", 10, BG))]
+                      if i == 0 else []),
+                ]))
+            if len(photos) < MAX_PHOTOS:
+                tiles.append(ft.Container(width=tile, height=tile, border_radius=12, bgcolor=EMPTY,
+                                          alignment=ft.Alignment.CENTER, on_click=choose_photo, tooltip="再加一張",
+                                          content=ft.Column(horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                                                            tight=True, spacing=4, controls=[
+                                              ft.Icon(ft.Icons.ADD, size=22, color=MUTED),
+                                              sans(f"{len(photos)}/{MAX_PHOTOS}", 11, MUTED)])))
+            photo_slot.content = ft.Row(tiles, wrap=True, spacing=8, run_spacing=8)
 
         async def choose_photo(e):
+            if len(draft["photos"]) >= MAX_PHOTOS:
+                toast(f"一餐最多 {MAX_PHOTOS} 張照片")
+                return
             data = await pick_photo()
             if data:
-                draft["photo"] = make_thumbnail(data) if HAS_PILLOW else data
+                draft["photos"].append(make_thumbnail(data) if HAS_PILLOW else data)
                 paint_photo()
                 photo_slot.update()
 
         paint_photo()
-        photo_slot.on_click = choose_photo
 
         tag_row = ft.Row(wrap=True, spacing=8, run_spacing=8)
 
+        def all_tags():
+            extra = [t for t in draft["tags"] if t not in PRESET_TAGS and t not in store.custom_tags]
+            return PRESET_TAGS + store.custom_tags + extra
+
         def paint_tags():
-            tag_row.controls = [chip("#" + t, t in draft["tags"], toggle_tag(t)) for t in PRESET_TAGS]
+            tag_row.controls = [chip("#" + t, t in draft["tags"], toggle_tag(t)) for t in all_tags()]
 
         def toggle_tag(t):
             def handler(e):
+                if t not in draft["tags"] and len(draft["tags"]) >= 5:
+                    toast("一餐最多 5 個標籤")
+                    return
                 draft["tags"] ^= {t}
                 paint_tags()
                 tag_row.update()
             return handler
 
+        async def add_tag(e=None):
+            t = (new_tag_field.value or "").strip().lstrip("#＃").replace(" ", "")[:10]
+            if not t:
+                return
+            await store.add_custom_tag(t)
+            if len(draft["tags"]) < 5:
+                draft["tags"].add(t)
+            new_tag_field.value = ""
+            paint_tags()
+            tag_row.update()
+            new_tag_field.update()
+
+        new_tag_field = ft.TextField(value="", hint_text="自訂標籤，例如：期中救星", max_length=10, dense=True, expand=True,
+                                     border=ft.InputBorder.UNDERLINE, border_color=LINE, focused_border_color=INK,
+                                     cursor_color=ACCENT, on_submit=add_tag, on_change=lambda e: None,
+                                     text_style=ft.TextStyle(size=14, color=INK))
         paint_tags()
 
         def on_note(e):
@@ -1052,23 +1156,28 @@ async def main(page: ft.Page, cloud=None):
                 taipei_now(), name, area=r.area if r else "", restaurant_id=r.id if r else "",
                 walk_minutes=draft["walk"] or (walking_minutes(origin_building(), r) if r else 0),
                 surprise=draft["surprise"], note=(draft["note"] or "").strip(),
-                tags=sorted(draft["tags"], key=PRESET_TAGS.index) if draft["tags"] else [],
+                tags=sorted(draft["tags"], key=lambda t: all_tags().index(t)) if draft["tags"] else [],
                 price=price, party=draft["party"],
             )
             await store.add(entry)
-            if draft["photo"]:
+            if draft["photos"]:
                 try:
-                    await store.set_photo(entry, draft["photo"])
+                    await store.set_photo(entry, draft["photos"][0])
+                    if len(draft["photos"]) > 1:
+                        await store.set_extra_photos(entry, draft["photos"][1:])
                 except Exception:
-                    toast("照片存不進去，紀錄已保存")
+                    toast("手機空間不夠，部分照片沒存進去；紀錄已保存")
             shared = False
             if draft["share"] and ready():
-                photo_path = ""
-                if entry.id in store.photos and HAS_PILLOW:      # 縮圖已是 JPEG，約 50 KB
-                    ok, path = await cloud_call(cloud.upload_photo(store.photos[entry.id]))
-                    photo_path = path if ok else ""
+                paths = []
+                if HAS_PILLOW:                                       # 縮圖已是 JPEG，約 50 KB
+                    for data in store.all_photos(entry.id):
+                        ok, path = await cloud_call(cloud.upload_photo(data))
+                        if ok and path:
+                            paths.append(path)
                 ok, _ = await cloud_call(cloud.share_post(entry.restaurant_id, entry.name, entry.area, entry.note,
-                                                          entry.tags, photo_path))
+                                                          entry.tags, paths[0] if paths else "", paths[1:],
+                                                          entry.price, entry.walk_minutes))
                 shared = ok
             state["overlay"] = None
             state["tab"] = "feed"
@@ -1084,7 +1193,8 @@ async def main(page: ft.Page, cloud=None):
         share_text = sans("", 14, weight=ft.FontWeight.W_500)
         share_toggle = ft.Container(bgcolor=CARD, border_radius=16, padding=16,
                                     content=ft.Row([share_icon, ft.Column([
-                                        share_text, sans("照片、店名和短評會出現在台大的校園動態。", 12, MUTED, height=1.6)],
+                                        share_text, sans("照片、店名和短評會出現在校園動態，也會放進你的個人頁。",
+                                                         12, MUTED, height=1.6)],
                                         spacing=4, expand=True)], vertical_alignment=ft.CrossAxisAlignment.START))
 
         def paint_share():
@@ -1117,7 +1227,10 @@ async def main(page: ft.Page, cloud=None):
             caps(f"{WEEKDAYS_EN[now.weekday()]} · {now.day} {MONTHS_EN[now.month - 1]} · {time_of_day(now.hour)}"),
             ft.Column([section_label("WHERE", "在哪裡吃"), name_field, suggest_row], spacing=8),
             photo_slot,
-            ft.Column([section_label("TAGS", "標籤，最多顯示兩個"), tag_row], spacing=10),
+            ft.Column([section_label("TAGS", "標籤（最多 5 個，卡片上顯示前兩個）"), tag_row,
+                       ft.Row([ft.Text("#", size=16, color=MUTED), new_tag_field,
+                               ft.TextButton(content=sans("加入", 13, ACCENT), on_click=add_tag)],
+                              vertical_alignment=ft.CrossAxisAlignment.CENTER)], spacing=10),
             ft.Column([section_label("NOTE", "短評"), note_field], spacing=10),
             ft.Column([section_label("DETAILS", "人均與人數"),
                        ft.Row([price_field, ft.Container(width=8), party_row], wrap=True,
@@ -1720,6 +1833,8 @@ async def main(page: ft.Page, cloud=None):
         if ready():
             ok, rows = await cloud_call(cloud.feed(60), quiet=True)
             state["feed"] = rows if ok else (state["feed"] or [])
+            if state["friends"] is None:                # 動態要知道誰是好友（好友排前面）
+                await load_friends()
 
     async def load_meetups():
         if ready():
@@ -1849,6 +1964,7 @@ async def main(page: ft.Page, cloud=None):
             id=f"c{a['ref_id']}", author=a["actor_name"], initial=(a["actor_name"] or "?")[:1],
             at=to_taipei(a["created_at"]) or taipei_now(), place=a["restaurant_name"], area=a.get("area", ""),
             tags=list(a.get("tags") or []), note=a.get("note", ""), photo=photo,
+            extra_photos=[cloud.public_url(x) for x in (a.get("extra_photos") or []) if x],
             restaurant_id=a.get("restaurant_id", ""), cheered_by=list(a.get("cheer_names") or []),
             cloud_id=a["ref_id"], cheered=bool(a.get("cheered")), own=bool(a.get("mine")),
             dept=a.get("actor_dept", ""), actor_id=a.get("actor_id", ""),
@@ -1865,6 +1981,101 @@ async def main(page: ft.Page, cloud=None):
                 trailing or ft.Container(),
             ]),
         )
+
+    # ==================== 社群：動態摘要（派別統計、助力排行） ====================
+    def latest_by_actor(items: list[dict]) -> list[dict]:
+        """同一個人只算最新那一筆；好友排前面，其餘照時間。"""
+        seen, out = set(), []
+        for a in items:                                 # feed 已經是新到舊
+            if a.get("actor_id") in seen:
+                continue
+            seen.add(a.get("actor_id"))
+            out.append(a)
+        fr = friend_ids()
+        return sorted(out, key=lambda a: a.get("actor_id") not in fr)
+
+    def summary_card(caption: str, body: list):
+        return ft.Container(bgcolor=CARD, border=hairline(), border_radius=18, padding=pad(16, 14, 16, 12),
+                            content=ft.Column([caps(caption, 11), *body], spacing=10))
+
+    def mini_avatar(a: dict, size: int = 30):
+        name = a.get("actor_name") or "?"
+        return ft.Container(on_click=user_opener(a.get("actor_id"), name), tooltip=name,
+                            border=ft.Border.all(2, CARD), border_radius=size / 2 + 2,
+                            content=avatar(name[:1], size))
+
+    def toggle_flag(key: str):
+        def handler(e):
+            state[key] = not state[key]
+            render(keep_scroll=True)
+        return handler
+
+    def quiz_summary(items: list[dict]):
+        people = latest_by_actor(items)
+        if not people:
+            return None
+        counts: dict[str, int] = {}
+        for a in people:
+            counts[a.get("extra", "")] = counts.get(a.get("extra", ""), 0) + 1
+        top, n_top = max(counts.items(), key=lambda kv: kv[1])
+        fr = friend_ids()
+        friend = next((a for a in people if a.get("actor_id") in fr), None)
+        sub = f"好友 {friend['actor_name']} 是「{friend.get('extra', '')}」" if friend else f"最多：{top} {n_top} 人"
+        stack = ft.Row(spacing=-10, tight=True, controls=[mini_avatar(a) for a in people[:3]] + (
+            [ft.Container(width=34, height=34, border_radius=17, bgcolor=EMPTY, border=ft.Border.all(2, CARD),
+                          alignment=ft.Alignment.CENTER, content=sans(f"+{len(people) - 3}", 11, MUTED))]
+            if len(people) > 3 else []))
+        body = [ft.Row(spacing=12, vertical_alignment=ft.CrossAxisAlignment.CENTER, controls=[
+            stack,
+            ft.Container(expand=True, on_click=toggle_flag("quiz_open"), content=ft.Column(spacing=2, controls=[
+                sans(f"{len(people)} 人這週測了吃貨派別", 14, INK),
+                sans(sub, 11, MUTED, max_lines=1)])),
+            ft.TextButton(content=sans("我也測", 13, INK), on_click=lambda e: open_overlay("fun")),
+        ])]
+        if state["quiz_open"]:
+            body += [ft.Container(on_click=user_opener(a.get("actor_id"), a["actor_name"]), padding=pad(0, 4, 0, 4),
+                                  content=ft.Row(spacing=10, vertical_alignment=ft.CrossAxisAlignment.CENTER, controls=[
+                                      avatar((a["actor_name"] or "?")[:1], 24),
+                                      sans(a["actor_name"], 13, INK),
+                                      ft.Container(expand=True, content=sans(f"「{a.get('extra', '')}」", 13, BODY,
+                                                                             max_lines=1))]))
+                     for a in people[:20]]
+        body.append(ft.Container(on_click=toggle_flag("quiz_open"),
+                                 content=sans("收起" if state["quiz_open"] else "看每個人的結果 ›", 12, MUTED)))
+        return summary_card("吃貨派別", body)
+
+    def boost_ranking(items: list[dict]):
+        shops: dict[str, dict] = {}
+        fr = friend_ids()
+        for a in items:
+            k = a.get("restaurant_id") or a.get("restaurant_name", "")
+            s = shops.setdefault(k, {"a": a, "people": {}})
+            s["people"].setdefault(a.get("actor_id"), a.get("actor_name", ""))
+        if not shops:
+            return None
+        ranked = sorted(shops.values(), key=lambda s: -len(s["people"]))
+        shown = ranked[:10] if state["boost_open"] else ranked[:3]
+        rows = []
+        for i, s in enumerate(shown, 1):
+            a = s["a"]
+            names = sorted(s["people"].items(), key=lambda kv: kv[0] not in fr)
+            who = "、".join(n for _, n in names[:2]) + (" 等" if len(names) > 2 else "")
+            r = by_id.get(a.get("restaurant_id", ""))
+            rows.append(ft.Container(
+                border=bottom_line() if i < len(shown) else None, padding=pad(0, 8, 0, 8),
+                on_click=(lambda e, r=r: open_overlay("place", restaurant=r)) if r else None,
+                content=ft.Row(spacing=12, vertical_alignment=ft.CrossAxisAlignment.CENTER, controls=[
+                    ft.Container(width=16, content=sans(str(i), 13, MUTED)),
+                    ft.Column(spacing=1, expand=True, controls=[
+                        sans(a.get("restaurant_name", ""), 14, INK, max_lines=1),
+                        sans(who, 11, MUTED, max_lines=1)]),
+                    ft.Row([ft.Icon(ft.Icons.LOCAL_FIRE_DEPARTMENT_OUTLINED, size=16, color=ACCENT),
+                            sans(str(len(s["people"])), 13, ACCENT)], spacing=2, tight=True),
+                ])))
+        if len(ranked) > 3:
+            rows.append(ft.Container(on_click=toggle_flag("boost_open"), padding=pad(0, 4, 0, 0),
+                                     content=sans("收起" if state["boost_open"] else f"看全部 {len(ranked)} 家 ›", 12, MUTED)))
+        return summary_card("本週助力排行", [ft.Column(rows, spacing=0)])
 
     def cloud_feed_item(a: dict, cw: int):
         verb = a["verb"]
@@ -2267,9 +2478,11 @@ async def main(page: ft.Page, cloud=None):
             for p in members:
                 sub = " · ".join(x for x in [p.get("dept", ""), p.get("title", "")] if x)
                 people.append(ft.Row(spacing=10, controls=[
-                    avatar((p["display_name"] or "?")[:1], 30),
-                    ft.Column(spacing=1, expand=True, controls=[sans(p["display_name"], 14, weight=ft.FontWeight.W_500),
-                                                                sans(sub, 11, MUTED)]),
+                    ft.Container(expand=True, on_click=user_opener(p["user_id"], p["display_name"]),
+                                 content=ft.Row(spacing=10, controls=[
+                                     avatar((p["display_name"] or "?")[:1], 30),
+                                     ft.Column(spacing=1, expand=True, controls=[
+                                         sans(p["display_name"], 14, weight=ft.FontWeight.W_500), sans(sub, 11, MUTED)])])),
                     caps("主揪") if p["user_id"] == m["host_id"] else ft.Container(),
                     add_friend_button(p) if p["user_id"] != cloud.user_id and p["user_id"] not in friend_ids()
                     else ft.Container()]))
@@ -2364,7 +2577,8 @@ async def main(page: ft.Page, cloud=None):
         radar = bool(ov.get("radar"))
         d = ov.setdefault("draft", {"name": "", "restaurant": ov.get("restaurant"), "day": 0, "time": "",
                                     "capacity": 2 if radar else 4, "theme": "", "pact": store.pact,
-                                    "vis": ov.get("vis", "public"), "invite": set()})
+                                    "vis": (ov.get("prefill") or {}).get("vis", ov.get("vis", "public")),
+                                    "invite": set((ov.get("prefill") or {}).get("invite", set()))})
         if d["restaurant"] and not d["name"]:
             d["name"] = d["restaurant"].name
         now = taipei_now()
@@ -2816,9 +3030,11 @@ async def main(page: ft.Page, cloud=None):
                     return handler
                 sub = " · ".join(v for v in [x.get("dept", ""), x.get("title", "")] if v)
                 rows.append(ft.Row(spacing=10, vertical_alignment=ft.CrossAxisAlignment.CENTER, controls=[
-                    avatar((x["display_name"] or "?")[:1], 32),
-                    ft.Column(spacing=1, expand=True, controls=[sans(x["display_name"], 14, weight=ft.FontWeight.W_500),
-                                                                sans(sub, 11, MUTED)]),
+                    ft.Container(expand=True, on_click=user_opener(x["user_id"], x["display_name"]),
+                                 content=ft.Row(spacing=10, controls=[
+                                     avatar((x["display_name"] or "?")[:1], 32),
+                                     ft.Column(spacing=1, expand=True, controls=[
+                                         sans(x["display_name"], 14, weight=ft.FontWeight.W_500), sans(sub, 11, MUTED)])])),
                     ft.TextButton(content=sans("解除", 12, MUTED), on_click=remove(x["user_id"], x["display_name"]))]))
             body.append(ft.Column([section_label("FRIENDS", f"{len(f['list'])} 位好友"),
                                    *(rows or [sans("還沒有好友。把上面的連結傳給一起吃飯的朋友吧。", 13, MUTED)])],
@@ -2827,6 +3043,231 @@ async def main(page: ft.Page, cloud=None):
                              "一起吃過公開飯局的人，也可以在飯局頁按「加好友」，對方同意才會成立。", 11, MUTED, height=1.7))
         return [ft.Container(padding=pad(8, 8, 8, 0), content=back),
                 ft.Container(padding=pad(PAD, 4, PAD, 0), content=ft.Column(body, spacing=20))]
+
+    def visibility_row(p: dict):
+        current = p.get("profile_visibility", "public")
+
+        def setter(value):
+            async def handler(e):
+                ok, _ = await cloud_call(cloud.set_profile_visibility(value))
+                if ok:
+                    p["profile_visibility"] = value
+                    toast({"public": "全校同學都看得到你的個人頁", "friends": "只有好友看得到你的個人頁",
+                           "private": "個人頁只有你自己看得到"}[value])
+                    render(keep_scroll=True)
+            return handler
+
+        return ft.Column(spacing=8, controls=[
+            caps("MY PAGE · 誰看得到我的個人頁"),
+            ft.Row([chip("全校同學", current == "public", setter("public")),
+                    chip("只給好友", current == "friends", setter("friends")),
+                    chip("只有自己", current == "private", setter("private"))], spacing=8, wrap=True),
+            sans("個人頁只放你勾選「分享」的那幾餐；沒分享的紀錄一直只存在你的手機。", 11, MUTED, height=1.6)])
+
+    # ==================== 社群：別人的個人頁 ====================
+    def user_opener(user_id: str | None, name: str = ""):
+        async def handler(e):
+            await open_user(user_id, name)
+        return handler
+
+    async def open_user(user_id: str | None, name: str = "", year: int | None = None, month: int | None = None):
+        if not user_id or not cloud.enabled:
+            return
+        if not ready():
+            open_overlay("login")
+            return
+        now = taipei_now()
+        ov = state["overlay"] if (state["overlay"] and state["overlay"]["kind"] == "user"
+                                  and state["overlay"].get("user_id") == user_id) else None
+        if ov is None:
+            state["overlay"] = ov = {"kind": "user", "user_id": user_id, "name": name, "prof": None, "posts": None,
+                                     "year": now.year, "month": now.month}
+        if year:
+            ov["year"], ov["month"], ov["posts"] = year, month, None
+        render()
+        if ov["prof"] is None:
+            ok, prof = await cloud_call(cloud.profile_of(user_id), quiet=True)
+            ov["prof"] = prof if ok else {"ok": False, "reason": "載入失敗，請稍後再試", "name": name}
+        if ov["prof"].get("ok"):
+            ok, rows = await cloud_call(cloud.profile_posts(user_id, ov["year"], ov["month"]), quiet=True)
+            ov["posts"] = rows if ok else []
+        if state["overlay"] is ov:
+            render(keep_scroll=True)
+
+    def user_screen(cw: int):
+        ov = state["overlay"]
+        prof = ov.get("prof")
+        back = ft.Row([ft.IconButton(icon=ft.Icons.ARROW_BACK_IOS_NEW, icon_color=INK, icon_size=20, tooltip="返回",
+                                     on_click=lambda e: close_overlay())])
+        name = (prof or {}).get("name") or ov.get("name") or "?"
+        blocks = [profile_header(name, prof if prof and prof.get("ok") else None)]
+        if prof is None:
+            blocks.append(sans("載入中…", 13, MUTED))
+            return [ft.Container(padding=pad(8, 8, 8, 0), content=back),
+                    ft.Container(padding=pad(PAD, 4, PAD, 0), content=ft.Column(blocks, spacing=20))]
+        uid = ov["user_id"]
+        if not prof.get("ok"):
+            blocks.append(ft.Container(bgcolor=CARD, border=hairline(), border_radius=16, padding=18,
+                                       content=sans(prof.get("reason", "看不到這個人的個人頁"), 14, BODY, height=1.7)))
+            return [ft.Container(padding=pad(8, 8, 8, 0), content=back),
+                    ft.Container(padding=pad(PAD, 4, PAD, 0), content=ft.Column(blocks, spacing=20))]
+
+        # 動作：加好友／約他吃飯
+        if not prof.get("is_me"):
+            async def add_friend(e):
+                ok, res = await cloud_call(cloud.request_friend(uid))
+                if ok:
+                    toast(res[1] or "已送出邀請")
+                    ov["prof"] = None
+                    await open_user(uid, name)
+
+            async def invite_meal(e):
+                if state["friends"] is None:
+                    await load_friends()
+                state["overlay"] = {"kind": "newmeet", "radar": False,
+                                    "prefill": {"vis": "private", "invite": {uid}}}
+                render()
+
+            acts = []
+            if prof.get("is_friend"):
+                acts.append(pill(f"約 {name} 吃飯", invite_meal, expand=True, icon=ft.Icons.RESTAURANT))
+            else:
+                acts.append(pill("加好友", add_friend, filled=False, expand=True, icon=ft.Icons.PERSON_ADD_ALT))
+            blocks.append(ft.Row(acts, spacing=10))
+
+        # 口味相似度
+        sim = prof.get("similarity")
+        if sim is not None:
+            common = prof.get("common_places") or []
+            blocks.append(ft.Container(
+                bgcolor=CARD, border=hairline(), border_radius=18, padding=18,
+                content=ft.Row(spacing=16, vertical_alignment=ft.CrossAxisAlignment.CENTER, controls=[
+                    serif(f"{sim}%", 34, ACCENT, height=1.0),
+                    ft.Column(spacing=4, expand=True, controls=[
+                        sans("你們的口味相似度", 14, weight=ft.FontWeight.W_500),
+                        sans(("都吃過 " + "、".join(common)) if common else "還沒有一起去過的店，換你帶他去一家？",
+                             12, MUTED, height=1.6)])])))
+
+        # 本月數據卡
+        posts = ov.get("posts")
+        y, m = ov["year"], ov["month"]
+
+        def shift(delta):
+            async def handler(e):
+                yy, mm = y + (m - 1 + delta) // 12, (m - 1 + delta) % 12 + 1
+                await open_user(uid, name, yy, mm)
+            return handler
+
+        blocks.append(ft.Row(alignment=ft.MainAxisAlignment.SPACE_BETWEEN, controls=[
+            ft.IconButton(icon=ft.Icons.CHEVRON_LEFT, icon_color=INK, on_click=shift(-1), tooltip="上個月"),
+            serif(f"{y} 年 {m} 月", 20, height=1.2),
+            ft.IconButton(icon=ft.Icons.CHEVRON_RIGHT, icon_color=INK, on_click=shift(1), tooltip="下個月")]))
+        if posts is None:
+            blocks.append(sans("載入中…", 13, MUTED))
+        else:
+            meals = len(posts)
+            places = len({x["restaurant_name"] for x in posts})
+            km = round(sum(x.get("walk_minutes") or 0 for x in posts) * 75 * 2 / 1000, 1)
+
+            def stat(value, label):
+                return ft.Container(expand=True, padding=pad(0, 14, 0, 14), content=ft.Column(spacing=4, controls=[
+                    serif(str(value), 30, height=1.1), caps(label)]))
+            blocks.append(ft.Container(border=ft.Border(top=ft.BorderSide(1, LINE), bottom=ft.BorderSide(1, LINE)),
+                                       content=ft.Row([stat(meals, f"{MONTHS_EN[m - 1]} · 餐"), stat(places, "家店"),
+                                                       stat(km, "KM 走路")], spacing=12)))
+            # 飯 Dump：這個月分享的每張照片
+            tiles = []
+            tile = (cw - PAD * 2 - 8) / 3
+            for x in posts:
+                urls = [cloud.public_url(u) for u in [x.get("photo_path"), *(x.get("extra_photos") or [])] if u]
+                if not urls:
+                    continue
+                tiles.append(ft.Container(width=tile, height=tile, border_radius=8,
+                                          clip_behavior=ft.ClipBehavior.ANTI_ALIAS, on_click=post_peek(x, urls, name),
+                                          content=ft.Stack([
+                                              ft.Image(src=urls[0], width=tile, height=tile, fit=ft.BoxFit.COVER),
+                                              *([ft.Container(right=6, top=6, content=ft.Icon(
+                                                  ft.Icons.COLLECTIONS_OUTLINED, size=16, color=BG))]
+                                                if len(urls) > 1 else [])])))
+            blocks.append(ft.Column(spacing=10, controls=[
+                section_label("DUMP", f"{m} 月的飯 Dump"),
+                ft.Row(tiles, wrap=True, spacing=4, run_spacing=4) if tiles else
+                sans("這個月還沒有分享有照片的食記。", 13, MUTED)]))
+            no_photo = [x for x in posts if not x.get("photo_path")]
+            if no_photo:
+                blocks.append(ft.Column(spacing=0, controls=[
+                    ft.Container(border=bottom_line(), padding=pad(0, 10, 0, 10), on_click=post_peek(x, [], name),
+                                 content=ft.Row([ft.Container(expand=True, content=serif(x["restaurant_name"], 16)),
+                                                 sans(" ".join("#" + t for t in (x.get("tags") or [])[:2]), 12, MUTED)]))
+                    for x in no_photo]))
+        top = prof.get("top_places") or []
+        if top:
+            rows = []
+            for i, t in enumerate(top):
+                r = by_id.get(t["restaurant_id"])
+                rows.append(ft.Container(border=bottom_line(), padding=pad(0, 10, 0, 10),
+                                         on_click=(lambda e, r=r: open_overlay("place", restaurant=r)) if r else None,
+                                         content=ft.Row(spacing=12, vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                                                        controls=[serif(f"{i + 1:02d}", 18, ACCENT, height=1.0),
+                                                                  ft.Container(expand=True, content=serif(t["name"], 17)),
+                                                                  sans(f"{t['count']} 次", 12, MUTED),
+                                                                  me_too_button(r, t["name"])])))
+            blocks.append(ft.Column([section_label("FAVORITES", f"{name} 的愛店"), *rows], spacing=0))
+        blocks.append(sans("這裡只有他選擇分享的餐點。不顯示追蹤數或按讚數，吃飯不用比人氣。", 11, MUTED, height=1.7))
+        return [ft.Container(padding=pad(8, 8, 8, 0), content=back),
+                ft.Container(padding=pad(PAD, 4, PAD, 0), content=ft.Column(blocks, spacing=20))]
+
+    def profile_header(name: str, prof: dict | None):
+        """個人頁上方：大頭像、暱稱、系、吃貨派別徽章、食記數。"""
+        tribe_key = (prof or {}).get("tribe") or ""
+        title = (prof or {}).get("title") or ""
+        quip = TRIBES.get(tribe_key, ("", ""))[1]
+        ring = ft.Container(width=92, height=92, border_radius=46, padding=4,
+                            border=border_all(2, COFFEE if title else LINE),
+                            content=avatar(name[:1], 80, "#E8E1D6"))
+        info = [serif(name, 28, weight=ft.FontWeight.W_600, height=1.2)]
+        if prof and prof.get("dept"):
+            info.append(sans(prof["dept"], 13, MUTED))
+        if prof is not None:
+            info.append(sans(f"{prof.get('posts', 0)} 則食記", 12, MUTED))
+        out = [ft.Row(spacing=18, vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                      controls=[ring, ft.Column(info, spacing=4, expand=True)])]
+        if title:
+            out.append(ft.Container(
+                bgcolor=CARD, border=hairline(COFFEE), border_radius=16, padding=pad(14, 10, 14, 10),
+                content=ft.Column(spacing=3, controls=[
+                    ft.Row([ft.Icon(ft.Icons.AUTO_AWESOME, size=16, color=COFFEE),
+                            sans(f"吃貨派別：{title}", 14, COFFEE, ft.FontWeight.W_500)], spacing=6),
+                    *([sans(quip, 12, MUTED, height=1.6)] if quip else [])])))
+        elif prof is not None and prof.get("is_me"):
+            out.append(ft.TextButton(content=sans("還沒有吃貨派別，去做測驗 →", 13, ACCENT),
+                                     on_click=lambda e: open_overlay("fun")))
+        elif prof is not None:
+            out.append(sans("還沒測吃貨派別", 12, MUTED))
+        return ft.Column(out, spacing=14)
+
+    def me_too_button(r, name: str):
+        """「我也想吃」：把別人的店加進自己的想去清單。"""
+        item = wish_item_from_restaurant(r) if r else {"key": f"name:{name}", "name": name, "area": ""}
+        on = store.wished(item["key"])
+
+        async def handler(e):
+            added = await store.toggle_wish(item)
+            toast(f"已加進想去：{name}" if added else f"已從想去拿掉：{name}")
+            render(keep_scroll=True)
+        return ft.TextButton(content=sans("已在想去" if on else "我也想吃", 12, MUTED if on else ACCENT), on_click=handler)
+
+    def post_peek(x: dict, urls: list, owner: str):
+        def handler(e):
+            when = to_taipei(x["created_at"])
+            post = Post(id=f"p{x['id']}", author=owner, initial=(owner or "?")[:1], at=when or taipei_now(),
+                        place=x["restaurant_name"], area=x.get("area", ""), tags=list(x.get("tags") or []),
+                        note=x.get("note", ""), photo=urls[0] if urls else None, extra_photos=urls[1:],
+                        price=x.get("price") or 0, walk=x.get("walk_minutes") or 0,
+                        restaurant_id=x.get("restaurant_id", ""), cloud_id=x["id"])
+            state["overlay"] = {"kind": "post", "post": post, "back": state["overlay"]}   # 返回時回到個人頁
+            render()
+        return handler
 
     def profile_card():
         if not ready():
@@ -2840,7 +3281,10 @@ async def main(page: ft.Page, cloud=None):
         return ft.Column(spacing=10, controls=[
             ft.Row(spacing=14, vertical_alignment=ft.CrossAxisAlignment.CENTER, controls=[
                 avatar(p["display_name"][:1], 56, "#E8E1D6"), ft.Column(info, spacing=4, expand=True)]),
+            visibility_row(p),
             ft.Row(spacing=0, wrap=True, controls=[
+                ft.TextButton(content=sans("看我的個人頁", 13, INK),
+                              on_click=user_opener(cloud.user_id, p["display_name"])),
                 ft.TextButton(content=sans("好友", 13, INK), on_click=open_friends),
                 ft.TextButton(content=sans("吃貨派別測驗", 13, INK), on_click=lambda e: open_overlay("fun")),
                 ft.TextButton(content=sans("改暱稱", 13, MUTED), on_click=lambda e: open_overlay("login")),
@@ -2904,7 +3348,8 @@ async def main(page: ft.Page, cloud=None):
         render()
 
     def close_overlay():
-        state["overlay"] = None
+        ov = state["overlay"]
+        state["overlay"] = ov.get("back") if ov else None     # 從個人頁點進食記：返回時回到個人頁
         render()
 
     NAV = [("feed", "動態", ft.Icons.VIEW_AGENDA_OUTLINED, ft.Icons.VIEW_AGENDA),
@@ -2953,6 +3398,7 @@ async def main(page: ft.Page, cloud=None):
             kind = ov["kind"]
             screens = {"post": detail_screen, "record": record_screen, "place": place_screen, "quiz": quiz_screen,
                        "login": login_screen, "fun": fun_screen, "meetup": meetup_screen, "newmeet": newmeet_screen,
+                       "user": user_screen,
                        "friends": friends_screen}
             controls = screens[kind](cw)
         else:

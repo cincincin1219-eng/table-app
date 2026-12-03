@@ -132,7 +132,7 @@ python3 src/demo_cli.py            # 或 flet run --web src/main.py
 python3 tools/make_starter.py data_work/verify_list_20261119.csv
 ```
 
-從確認清單挑出「台大附近、正餐、OSM 上有營業時間」的店（目前 74 家）直接寫進 App，馬上能試用。
+從確認清單挑出「台大附近、正餐、OSM 上有營業時間」的店直接寫進 App。現在 App 只保留《台大美食圖鑑系列》裡的店（104 家），用 `python3 tools/import_guide.py` 重建。
 價格是依店名或料理類型**估計**的，App 會標「（估）」；營業時間來自 OSM，可能過時；過敏原空白代表「不知道」。
 組員在 Google 地圖看到價格範圍後，可以直接改 `tools/make_starter.py` 最上面的 `PRICE_BY_NAME`，再執行一次。
 全部人工確認完，改用下面步驟 3 的 build_restaurants.py 匯入正式資料。

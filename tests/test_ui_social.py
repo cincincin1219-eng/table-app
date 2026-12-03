@@ -141,7 +141,9 @@ def test_two_students_meet_up():
         await join(page, "小魚", "資工系")
         await click(page, "動態")
         text = all_text(page)
-        assert any("安安 幫「大狗麵線」助力" in t for t in text) and "麵線很滑，下雨天剛好" in text
+        assert "本週助力排行" in text and any("大狗麵線" == t for t in text) and "麵線很滑，下雨天剛好" in text
+        # 版面：上面是助力排行、飯局，下面才是食記
+        assert text.index("本週助力排行") < text.index("正在揪的飯局") < text.index("最新食記") < text.index("麵線很滑，下雨天剛好")
         await click(page, "同感")
         await click(page, "飯局")
         assert any("1 位同系" in t for t in all_text(page))
@@ -172,7 +174,7 @@ def test_two_students_meet_up():
         # 安安再打開 App：自動還是安安，看到稱號動態，排行榜有大狗麵線
         page = await open_app(cloud, an_session)
         assert "看看台大今天吃什麼" not in all_text(page)
-        assert any("小魚兒 測出「" in t for t in all_text(page))
+        assert "1 人這週測了吃貨派別" in all_text(page) and any(t.startswith("好友 小魚兒 是「") or t.startswith("最多：") for t in all_text(page))
         await click(page, "探索")
         assert "1 人助力" in " ".join(all_text(page))
 
@@ -200,7 +202,9 @@ def test_navigation_uses_shop_name_except_chains():
     rs = {r.name: r for r in load_restaurants()}
     url = main.walk_url(rs["築本屋"])
     assert "travelmode=walking" in url and "%E7%AF%89%E6%9C%AC%E5%B1%8B" in url    # 築本屋
-    assert main.place_query(rs["麥當勞"]).replace(".", "").replace(",", "").isdigit()
+    import dataclasses
+    chain = dataclasses.replace(rs["築本屋"], name="麥當勞")     # 圖鑑沒有連鎖店，自己做一家測
+    assert main.place_query(chain).replace(".", "").replace(",", "").isdigit()
 
 
 def test_friend_link_and_friends_only_meetup():
@@ -309,3 +313,96 @@ def test_private_meetup_invite_schedule_and_link():
         assert "加入行事曆" in all_text(page)
 
     asyncio.run(scenario())
+
+
+def jpeg_bytes(color):
+    import io
+    from PIL import Image
+    buf = io.BytesIO()
+    Image.new("RGB", (64, 64), color).save(buf, "JPEG")
+    return buf.getvalue()
+
+
+def test_profile_page_photos_custom_tags_and_invite():
+    """個人頁：多張照片＋自訂標籤的食記會出現在個人頁；好友看得到口味相似度，可以直接約吃飯。"""
+    cloud = FakeCloud()
+
+    async def scenario():
+        page = await open_app(cloud)
+        await join(page, "阿明", "電機系")
+        ming_id = cloud.user_id
+        code = await cloud.my_friend_code()
+        # 記一餐：兩張照片、自訂標籤、分享
+        await call(next(c for c in controls(page) if getattr(c, "tooltip", "") == "記錄這一餐").on_click)
+        await type_into(page, "店名，例如：巷尾麵舖", "築本屋")
+        ft.NEXT_PICK.append(jpeg_bytes("red"))
+        await click(page, "加照片（最多 5 張，可略過）")
+        ft.NEXT_PICK.append(jpeg_bytes("blue"))
+        await click(page, "1/5")
+        assert "2/5" in all_text(page)
+        await type_into(page, "自訂標籤，例如：期中救星", "期中救星")
+        await click(page, "加入", nth=0)
+        assert "#期中救星" in all_text(page)
+        await click(page, "記下這一餐")
+        post = next(iter(cloud.posts.values()))
+        assert post["tags"] == ["期中救星"] and len(post["extra"]) == 1 and post["photo"]
+
+        # 小魚加阿明好友，也去過築本屋 → 個人頁看得到、相似度 100%
+        page = await open_app(cloud, route=f"/friend/{code}")
+        await type_into(page, "暱稱（20 字內）", "小魚")
+        await click(page, "加入")
+        await cloud.share_post("osm0", "築本屋", "公館", "", [], "")
+        cloud.posts[max(cloud.posts)]["rid"] = post["rid"]
+        await open_main_user(page, ming_id)
+        text = all_text(page)
+        assert "阿明" in text and "100%" in text and "你們的口味相似度" in text
+        assert any("1" == t for t in text)                         # 這個月 1 餐
+        await click(page, "約 阿明 吃飯")
+        assert any("點名邀請（已選 1 位）" in t for t in all_text(page))
+
+    async def open_main_user(page, uid):
+        # 從好友名單點進去
+        await click(page, "我的")
+        await click(page, "好友")
+        await click(page, "阿明")
+
+    asyncio.run(scenario())
+
+
+def test_feed_summarizes_quiz_and_boosts():
+    """使用者變多時，測驗結果和助力不會一人一列洗版：收成派別統計＋本週助力排行，點名字能進個人頁。"""
+    cloud = FakeCloud()
+    names = ["大明", "haha", "小明", "笑笑羊", "阿草"]
+
+    async def scenario():
+        for i, name in enumerate(names):
+            page = await open_app(cloud)
+            await join(page, name, "")
+            await cloud.set_title("芋頭派守護神" if i < 3 else "公館宵夜巡守隊", "taro" if i < 3 else "nightowl")
+            await cloud.boost("osmA", "Gia越式河粉", "校內")
+            if i % 2 == 0:
+                await cloud.boost("osmB", "墨洋拉麵", "公館")
+            if i == 0:
+                for k in range(3):
+                    await cloud.boost(f"osmX{k}", f"小店{k}", "公館")
+        page = await open_app(cloud)
+        await join(page, "新同學", "")
+        await click(page, "動態")
+        await asyncio.sleep(0)
+        state_text = all_text(page)
+        joined = " ".join(state_text)
+        assert "5 人這週測了吃貨派別" in joined and "最多：芋頭派守護神 3 人" in joined
+        assert "本週助力排行" in joined and "Gia越式河粉" in joined and "墨洋拉麵" in joined
+        assert "測出" not in joined and "幫「" not in joined         # 不再一人一列
+        assert "小店0" not in joined and "看全部 5 家 ›" in joined    # 只顯示前 3 名
+        await click(page, "看全部 5 家 ›")
+        assert "小店0" in " ".join(all_text(page))
+        await click(page, "看每個人的結果 ›")
+        joined = " ".join(all_text(page))
+        assert "「公館宵夜巡守隊」" in joined
+        await click(page, "笑笑羊")                                  # 點名字 → 個人頁
+        assert "笑笑羊" in " ".join(all_text(page))
+        return page
+
+    page = asyncio.run(scenario())
+    assert page is not None

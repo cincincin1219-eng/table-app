@@ -201,3 +201,34 @@ def test_private_meetup_invites_and_schedule(db):
     # 主揪取消 → 行程裡顯示已取消
     as_user(host, f"select leave_meetup({mid});")
     assert as_user(yu, f"select status from my_schedule() where id = {mid};") == "cancelled"
+
+
+def test_profiles_visibility_and_similarity(db):
+    a, b, c = new_user("阿明"), new_user("阿華"), new_user("路人")
+    as_user(b, f"select add_friend_by_code('{as_user(a, 'select my_friend_code();')}');")
+    # 多張照片＋花費＋步行
+    as_user(a, f"select share_post('osm1', '築本屋', '公館', '好吃', array['一人食','自訂標籤'], "
+               f"'{a}/1.jpg', array['{a}/2.jpg','{a}/3.jpg'], 160, 6);")
+    as_user(a, "select share_post('osm2', '好呷拉麵', '公館', '', '{}', '');")
+    as_user(b, "select share_post('osm1', '築本屋', '公館', '', '{}', '');")
+    with pytest.raises(RuntimeError, match="BAD_PHOTO_PATH"):
+        as_user(a, f"select share_post('osm1', '築本屋', '公館', '', '{{}}', '', array['{b}/x.jpg']);")
+
+    # 預設全校看得到；改成只給好友後：好友看得到、路人看不到
+    assert as_user(a, "select me()->>'profile_visibility';") == "public"
+    as_user(a, "select set_profile_visibility('friends');")
+    out = as_user(b, f"select profile_of('{a}')::text;")
+    assert '"ok" : true' in out and '"similarity" : 50' in out and "築本屋" in out
+    assert "只有好友看得到" in as_user(c, f"select profile_of('{a}')->>'reason';")
+    y, m = as_user(a, "select extract(year from now() at time zone 'Asia/Taipei')::int || ',' || "
+                      "extract(month from now() at time zone 'Asia/Taipei')::int;").split(",")
+    rows = as_user(b, f"select restaurant_name, cardinality(extra_photos), price, walk_minutes "
+                      f"from profile_posts('{a}', {y}, {m}) order by id limit 1;")
+    assert rows == "築本屋|2|160|6"
+    assert as_user(c, f"select count(*) from profile_posts('{a}', {y}, {m});") == "0"
+    as_user(a, "select set_profile_visibility('public');")
+    assert as_user(c, f"select count(*) from profile_posts('{a}', {y}, {m});") == "2"
+    assert as_user(a, "select me()->>'profile_visibility';") == "public"
+
+    as_user(a, "select set_profile_visibility('private');")                  # 改成只有自己
+    assert "不公開" in as_user(b, f"select profile_of('{a}')->>'reason';")

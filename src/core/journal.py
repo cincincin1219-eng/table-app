@@ -20,6 +20,7 @@ class MealEntry:
     walk_minutes: int = 0
     surprise: bool = False          # 是否來自「驚喜一下」
     has_photo: bool = False
+    extra_photos: int = 0           # 第 2～5 張照片的數量（照片本身另外存）
     note: str = ""
     tags: list = field(default_factory=list)    # 例如 ["一人食", "深夜"]
     price: int = 0                  # 這一餐大約花多少（0 = 沒填）
