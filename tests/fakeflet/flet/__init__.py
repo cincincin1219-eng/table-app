@@ -32,6 +32,17 @@ SAVED = []
 class FilePicker(Control):
     async def pick_files(self, **kw): return [_File(NEXT_PICK.pop())] if NEXT_PICK else []
     async def save_file(self, **kw): SAVED.append(kw); return None
+SHARED = []
+SHARE_STATUS = ["success"]
+class ShareFile:
+    def __init__(self, data=None, mime_type=None, name=None): self.data, self.mime_type, self.name = data, mime_type, name
+    @staticmethod
+    def from_bytes(data, mime_type=None, name=None): return ShareFile(data, mime_type, name)
+class _ShareResult:
+    def __init__(self, status): self.status = status
+class Share(Control):
+    async def share_files(self, files, **kw):
+        SHARED.append((files, kw)); return _ShareResult(SHARE_STATUS[0])
 class _Platform:
     def is_mobile(self): return False
 LAUNCHED = []

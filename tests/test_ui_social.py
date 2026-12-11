@@ -185,7 +185,8 @@ def test_without_cloud_config_app_still_works():
     async def scenario():
         ft._PREFS.clear()
         page = ft.Page()
-        await app.main(page)                                   # config.py 空白
+        from core.cloud import Cloud
+        await app.main(page, cloud=Cloud("", ""))              # 等於 config.py 空白（不管這台電腦有沒有填金鑰）
         assert "我的餐桌" in all_text(page)
         await click(page, "飯局")
         assert "社群功能還沒開通" in all_text(page)
@@ -406,3 +407,108 @@ def test_feed_summarizes_quiz_and_boosts():
 
     page = asyncio.run(scenario())
     assert page is not None
+
+
+def test_dump_shares_the_image_itself():
+    """分享到 IG／Threads 是把圖片本身丟進手機分享選單，不是只分享連結；瀏覽器不支援時改成存檔。"""
+    cloud = FakeCloud()
+
+    async def scenario():
+        page = await open_app(cloud)
+        await click(page, "我的")
+        await click(page, "每月 Dump")
+        ft.SHARED.clear(); ft.SAVED.clear()
+        await click(page, "分享圖片到 IG／Threads")
+        files, kw = ft.SHARED[-1]
+        assert files[0].mime_type == "image/png" and files[0].data[:8] == b"\x89PNG\r\n\x1a\n"
+        assert not ft.SAVED
+        ft.SHARE_STATUS[0] = "unavailable"                     # 電腦版瀏覽器不支援分享檔案 → 存檔
+        try:
+            await click(page, "分享圖片到 IG／Threads")
+            assert ft.SAVED and ft.SAVED[-1]["src_bytes"][:4] == b"\x89PNG"
+        finally:
+            ft.SHARE_STATUS[0] = "success"
+
+    asyncio.run(scenario())
+
+
+def test_edit_own_entry():
+    """自己的食記可以再編輯：改店名、短評、標籤、照片，不會變成兩篇。"""
+    cloud = FakeCloud()
+
+    async def scenario():
+        page = await open_app(cloud)
+        await call(next(c for c in controls(page) if getattr(c, "tooltip", "") == "記錄這一餐").on_click)
+        await type_into(page, "店名，例如：巷尾麵舖", "賢夫美食")
+        ft.NEXT_PICK.append(jpeg_bytes("red"))
+        await click(page, "加照片（最多 5 張，可略過）")
+        ft.NEXT_PICK.append(jpeg_bytes("blue"))
+        await click(page, "1/5")
+        await type_into(page, "一兩句就好：今天的主角是什麼？", "酥餅很香")
+        await click(page, "記下這一餐")
+        await click(page, "酥餅很香")                                    # 打開這篇食記
+        await call(next(c for c in controls(page) if getattr(c, "tooltip", "") == "更多").on_click)
+        await click(page, "編輯")
+        text = all_text(page)
+        assert "編輯食記" in text and "2/5" in text                       # 原本的內容和兩張照片都帶進來
+        await type_into(page, "一兩句就好：今天的主角是什麼？", "酥餅很香，蘿蔔絲餅更好吃")
+        await click(page, "#一人食")
+        await click(page, "儲存修改")
+        text = all_text(page)
+        assert any("已更新這篇食記" in t for t in toasts(page))
+        assert "酥餅很香，蘿蔔絲餅更好吃" in text and "編輯食記" not in text   # 回到更新後的食記
+        from core import journal
+        import main as m
+        entries = journal.loads(ft._PREFS[m.KEY_ENTRIES])                 # 還是只有一篇，內容是新的
+        assert len(entries) == 1 and entries[0].note == "酥餅很香，蘿蔔絲餅更好吃"
+        assert entries[0].tags == ["一人食"] and entries[0].has_photo and entries[0].extra_photos == 1
+
+    asyncio.run(scenario())
+
+
+def test_notifications_and_edit_syncs_shared_post():
+    """有人按同感 → 發文的人打開 App 看到鈴鐺紅點與通知；編輯分享過的食記，動態上的那篇一起更新。"""
+    cloud = FakeCloud()
+
+    async def scenario():
+        page = await open_app(cloud)
+        await join(page, "安安", "")
+        an_session = cloud.dump_session()
+        await call(next(c for c in controls(page) if getattr(c, "tooltip", "") == "記錄這一餐").on_click)
+        await type_into(page, "店名，例如：巷尾麵舖", "賢夫美食")
+        await type_into(page, "一兩句就好：今天的主角是什麼？", "酥餅很香")
+        await click(page, "記下這一餐")
+        pid = next(iter(cloud.posts))
+        an_phone = dict(ft._PREFS)                           # 安安手機裡的資料
+
+        page2 = await open_app(cloud)                       # 小魚按同感
+        await join(page2, "小魚", "")
+        await click(page2, "動態")
+        await click(page2, "同感")
+        assert (pid, cloud.user_id) in cloud.cheers
+
+        ft._PREFS.clear()                                     # 安安再打開 App：鈴鐺有 1
+        ft._PREFS.update(an_phone)
+        cloud.load_session(an_session)
+        page = ft.Page()
+        await app.main(page, cloud=cloud)
+        await click(page, "動態")
+        bell = next(c for c in controls(page) if getattr(c, "tooltip", "") == "通知")
+        assert "1" in texts(bell)
+        await call(bell.on_click)
+        assert "小魚 對你在「賢夫美食」的食記有同感" in all_text(page)
+        assert await cloud.unread_notifications() == 0       # 看過就算已讀
+        await click(page, "小魚 對你在「賢夫美食」的食記有同感")   # 點通知 → 打開那篇食記
+        assert "酥餅很香" in all_text(page)
+
+        # 編輯：動態上的那篇一起改，同感留著
+        await call(next(c for c in controls(page) if getattr(c, "tooltip", "") == "更多").on_click)
+        await click(page, "編輯")
+        assert any("校園動態上的那篇也會一起更新" in t for t in all_text(page))
+        await type_into(page, "一兩句就好：今天的主角是什麼？", "酥餅很香，蘿蔔絲餅更好吃")
+        await click(page, "儲存修改")
+        assert any("校園動態上的那篇也改好了" in t for t in toasts(page))
+        assert cloud.posts[pid]["note"] == "酥餅很香，蘿蔔絲餅更好吃" and len(cloud.posts) == 1
+        assert any(p == pid for p, _ in cloud.cheers)
+
+    asyncio.run(scenario())

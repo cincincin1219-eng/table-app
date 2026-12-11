@@ -178,13 +178,26 @@ create table if not exists meetup_invites (
   primary key (meetup_id, user_id)
 );
 
+-- 通知（V1.4）：誰對你的食記有同感、好友邀請、飯局邀請、有人加入你的飯局
+create table if not exists notifications (
+  id         bigserial primary key,
+  user_id    uuid   not null references profiles(id) on delete cascade,   -- 收到通知的人
+  actor_id   uuid   not null references profiles(id) on delete cascade,   -- 做這件事的人
+  kind       text   not null check (kind in ('cheer', 'friend_request', 'friend_added', 'meet_invite', 'meet_join')),
+  post_id    bigint references posts(id) on delete cascade,
+  meetup_id  bigint references meetups(id) on delete cascade,
+  created_at timestamptz not null default now(),
+  read_at    timestamptz
+);
+create index if not exists notifications_inbox on notifications (user_id, id desc);
+
 -- 資料表只能透過函式存取
 do $$
 declare t text;
 begin
   foreach t in array array['circles','allowed_emails','profiles','boosts','posts','reactions',
                            'meetups','meetup_members','activities','reports','blocks',
-                           'friendships','friend_requests','meetup_invites'] loop
+                           'friendships','friend_requests','meetup_invites','notifications'] loop
     execute format('alter table %I enable row level security', t);
     execute format('revoke all on %I from anon, authenticated', t);
   end loop;
@@ -797,6 +810,121 @@ language sql security definer set search_path = public as $$
   delete from friendships where a = least(auth.uid(), p_user) and b = greatest(auth.uid(), p_user);
 $$;
 
+-- ============ 編輯已分享的食記（V1.4） ============
+create or replace function update_post(p_post bigint, p_restaurant_id text, p_name text, p_area text, p_note text,
+                                       p_tags text[] default '{}', p_photo text default '',
+                                       p_extra_photos text[] default '{}', p_price int default 0,
+                                       p_walk int default 0) returns boolean
+language plpgsql security definer set search_path = public as $$
+declare x text;
+begin
+  if not exists (select 1 from posts where id = p_post and user_id = auth.uid()) then return false; end if;
+  foreach x in array (array[coalesce(p_photo, '')] || coalesce(p_extra_photos, '{}')) loop
+    if x <> '' and split_part(x, '/', 1) <> auth.uid()::text then
+      raise exception 'BAD_PHOTO_PATH';
+    end if;
+  end loop;
+  update posts set restaurant_id = coalesce(p_restaurant_id, ''), restaurant_name = p_name,
+                   area = coalesce(p_area, ''), note = coalesce(p_note, ''), tags = coalesce(p_tags[1:6], '{}'),
+                   photo_path = coalesce(p_photo, ''), extra_photos = coalesce(p_extra_photos[1:4], '{}'),
+                   price = greatest(coalesce(p_price, 0), 0), walk_minutes = greatest(coalesce(p_walk, 0), 0)
+  where id = p_post and user_id = auth.uid();
+  update activities set restaurant_id = coalesce(p_restaurant_id, ''), restaurant_name = p_name,
+                        area = coalesce(p_area, '')
+  where verb = 'post' and ref_id = p_post and actor_id = auth.uid();
+  return true;
+end $$;
+
+-- ============ 通知（V1.4）：由觸發器自動產生，App 只負責讀 ============
+create or replace function notify(p_user uuid, p_actor uuid, p_kind text, p_post bigint default null,
+                                  p_meetup bigint default null) returns void
+language plpgsql security definer set search_path = public as $$
+begin
+  if p_user is null or p_actor is null or p_user = p_actor or is_blocked_between(p_user, p_actor) then return; end if;
+  -- 同一個人對同一件事只留一則（例如取消同感再按一次，不會洗版）
+  delete from notifications where user_id = p_user and actor_id = p_actor and kind = p_kind
+    and post_id is not distinct from p_post and meetup_id is not distinct from p_meetup;
+  insert into notifications (user_id, actor_id, kind, post_id, meetup_id) values (p_user, p_actor, p_kind, p_post, p_meetup);
+end $$;
+
+create or replace function on_reaction_change() returns trigger
+language plpgsql security definer set search_path = public as $$
+begin
+  if tg_op = 'INSERT' then
+    perform notify((select user_id from posts where id = new.post_id), new.user_id, 'cheer', new.post_id, null);
+    return new;
+  end if;
+  delete from notifications where kind = 'cheer' and post_id = old.post_id and actor_id = old.user_id and read_at is null;
+  return old;
+end $$;
+drop trigger if exists reactions_notify on reactions;
+create trigger reactions_notify after insert or delete on reactions for each row execute function on_reaction_change();
+
+create or replace function on_friend_request() returns trigger
+language plpgsql security definer set search_path = public as $$
+begin
+  perform notify(new.to_id, new.from_id, 'friend_request');
+  return new;
+end $$;
+drop trigger if exists friend_requests_notify on friend_requests;
+create trigger friend_requests_notify after insert on friend_requests for each row execute function on_friend_request();
+
+create or replace function on_friendship() returns trigger
+language plpgsql security definer set search_path = public as $$
+declare me uuid := auth.uid();
+begin
+  if me is null then return new; end if;
+  perform notify(case when new.a = me then new.b else new.a end, me, 'friend_added');
+  delete from notifications where kind = 'friend_request' and user_id = me and actor_id in (new.a, new.b);
+  return new;
+end $$;
+drop trigger if exists friendships_notify on friendships;
+create trigger friendships_notify after insert on friendships for each row execute function on_friendship();
+
+create or replace function on_meetup_invite() returns trigger
+language plpgsql security definer set search_path = public as $$
+begin
+  if new.status = 'invited' then
+    perform notify(new.user_id, new.invited_by, 'meet_invite', null, new.meetup_id);
+  end if;
+  return new;
+end $$;
+drop trigger if exists meetup_invites_notify on meetup_invites;
+create trigger meetup_invites_notify after insert on meetup_invites for each row execute function on_meetup_invite();
+
+create or replace function on_meetup_join() returns trigger
+language plpgsql security definer set search_path = public as $$
+begin
+  perform notify((select host_id from meetups where id = new.meetup_id), new.user_id, 'meet_join', null, new.meetup_id);
+  return new;
+end $$;
+drop trigger if exists meetup_members_notify on meetup_members;
+create trigger meetup_members_notify after insert on meetup_members for each row execute function on_meetup_join();
+
+create or replace function my_notifications(p_limit int default 30)
+returns table (id bigint, kind text, actor_id uuid, actor_name text, post_id bigint, meetup_id bigint,
+               restaurant_name text, created_at timestamptz, unread boolean)
+language sql stable security definer set search_path = public as $$
+  select n.id, n.kind, n.actor_id, p.display_name, n.post_id, n.meetup_id,
+         coalesce(po.restaurant_name, m.restaurant_name, ''), n.created_at, n.read_at is null
+  from notifications n
+  join profiles p on p.id = n.actor_id
+  left join posts po on po.id = n.post_id
+  left join meetups m on m.id = n.meetup_id
+  where n.user_id = auth.uid()
+  order by n.id desc limit least(greatest(coalesce(p_limit, 30), 1), 100);
+$$;
+
+create or replace function unread_notifications() returns int
+language sql stable security definer set search_path = public as $$
+  select count(*)::int from notifications where user_id = auth.uid() and read_at is null;
+$$;
+
+create or replace function mark_notifications_read() returns void
+language sql security definer set search_path = public as $$
+  update notifications set read_at = now() where user_id = auth.uid() and read_at is null;
+$$;
+
 -- ============ 權限：函式只給登入的人用 ============
 do $$
 declare f text;
@@ -811,12 +939,16 @@ begin
     'request_friend(uuid)', 'friend_requests_to_me()', 'respond_friend(uuid, boolean)', 'my_friends()',
     'remove_friend(uuid)', 'invite_friends(bigint, uuid[])', 'respond_invite(bigint, boolean)',
     'meetup_invite_code(bigint)', 'join_by_invite_code(text)', 'my_schedule()', 'meetup_invites_of(bigint)',
-    'set_profile_visibility(text)', 'profile_of(uuid)', 'profile_posts(uuid, int, int)'] loop
+    'set_profile_visibility(text)', 'profile_of(uuid)', 'profile_posts(uuid, int, int)',
+    'update_post(bigint, text, text, text, text, text[], text, text[], int, int)',
+    'my_notifications(int)', 'unread_notifications()', 'mark_notifications_read()'] loop
     execute format('revoke all on function %s from public, anon', f);
     execute format('grant execute on function %s to authenticated', f);
   end loop;
   foreach f in array array['circle_for_email(text)', 'my_circle()', 'is_blocked_between(uuid, uuid)',
-                           'are_friends(uuid, uuid)', 'make_friends(uuid, uuid)', 'can_view_profile(uuid, uuid)'] loop
+                           'are_friends(uuid, uuid)', 'make_friends(uuid, uuid)', 'can_view_profile(uuid, uuid)',
+                           'notify(uuid, uuid, text, bigint, bigint)', 'on_reaction_change()', 'on_friend_request()',
+                           'on_friendship()', 'on_meetup_invite()', 'on_meetup_join()'] loop
     execute format('revoke all on function %s from public, anon, authenticated', f);
   end loop;
 end $$;

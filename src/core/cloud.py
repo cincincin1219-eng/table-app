@@ -269,6 +269,23 @@ class Cloud:
                               p_tags=list(tags), p_photo=photo_path, p_extra_photos=list(extra_photos or []),
                               p_price=int(price or 0), p_walk=int(walk or 0))
 
+    async def update_post(self, post_id: int, rid: str, name: str, area: str, note: str, tags: list[str],
+                          photo_path: str, extra_photos: list[str] | None = None, price: int = 0,
+                          walk: int = 0) -> bool:
+        return bool(await self.rpc("update_post", p_post=post_id, p_restaurant_id=rid, p_name=name, p_area=area,
+                                   p_note=note, p_tags=list(tags), p_photo=photo_path,
+                                   p_extra_photos=list(extra_photos or []), p_price=int(price or 0),
+                                   p_walk=int(walk or 0)))
+
+    async def notifications(self, limit: int = 30) -> list[dict]:
+        return await self.rpc("my_notifications", p_limit=limit) or []
+
+    async def unread_notifications(self) -> int:
+        return int(await self.rpc("unread_notifications") or 0)
+
+    async def mark_notifications_read(self):
+        await self.rpc("mark_notifications_read")
+
     async def toggle_cheer(self, post_id: int) -> bool:
         return bool(await self.rpc("toggle_cheer", p_post=post_id))
 

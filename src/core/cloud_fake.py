@@ -34,6 +34,7 @@ class FakeCloud:
         self.friend_reqs: set[tuple[str, str]] = set()      # (from, to)
         self.friend_codes: dict[str, str] = {}               # user id → code
         self.invites: dict[tuple[int, str], str] = {}        # (飯局, user) → invited/accepted/declined
+        self.notifs: list[dict] = []                         # 通知（規則和 schema.sql 的觸發器一樣）
         self._ids = itertools.count(1)
 
     # ---------- 帳號 ----------
@@ -174,9 +175,55 @@ class FakeCloud:
         key = (post_id, self.user_id)
         if key in self.cheers:
             self.cheers.discard(key)
+            self.notifs = [n for n in self.notifs if not (n["kind"] == "cheer" and n["post_id"] == post_id
+                                                          and n["actor"] == self.user_id and not n["read"])]
             return False
         self.cheers.add(key)
+        self._notify(self.posts[post_id]["user"], self.user_id, "cheer", post=post_id)
         return True
+
+    async def update_post(self, post_id, rid, name, area, note, tags, photo_path, extra_photos=None, price=0,
+                          walk=0):
+        post = self.posts.get(post_id)
+        if not post or post["user"] != self.user_id:
+            return False
+        for x in [photo_path, *(extra_photos or [])]:
+            if x and x.split("/")[0] != self.user_id:
+                raise CloudError("照片上傳失敗，請再試一次")
+        post.update(rid=rid, name=name, area=area, note=note, tags=list(tags)[:6], photo=photo_path,
+                    extra=list(extra_photos or [])[:4], price=price, walk=walk)
+        for a in self.activities:
+            if a["verb"] == "post" and a["ref_id"] == post_id:
+                a.update(restaurant_id=rid, restaurant_name=name, area=area)
+        return True
+
+    # ---------- 通知 ----------
+    def _notify(self, user, actor, kind, post=None, meetup=None):
+        if not user or not actor or user == actor or self._blocked(user, actor):
+            return
+        self.notifs = [n for n in self.notifs if not (n["user"] == user and n["actor"] == actor and n["kind"] == kind
+                                                      and n["post_id"] == post and n["meetup_id"] == meetup)]
+        self.notifs.append({"id": next(self._ids), "user": user, "actor": actor, "kind": kind, "post_id": post,
+                            "meetup_id": meetup, "at": self._now(), "read": False})
+
+    async def notifications(self, limit=30):
+        me, out = self.user_id, []
+        for n in sorted(self.notifs, key=lambda n: -n["id"]):
+            if n["user"] != me:
+                continue
+            name = (self.posts.get(n["post_id"]) or {}).get("name") or (self.meetups.get(n["meetup_id"]) or {}).get("name", "")
+            out.append({"id": n["id"], "kind": n["kind"], "actor_id": n["actor"], "actor_name": self._name(n["actor"]),
+                        "post_id": n["post_id"], "meetup_id": n["meetup_id"], "restaurant_name": name,
+                        "created_at": from_taipei(n["at"]), "unread": not n["read"]})
+        return out[:limit]
+
+    async def unread_notifications(self):
+        return sum(1 for n in self.notifs if n["user"] == self.user_id and not n["read"])
+
+    async def mark_notifications_read(self):
+        for n in self.notifs:
+            if n["user"] == self.user_id:
+                n["read"] = True
 
     async def feed(self, limit=40):
         me = self.user_id
@@ -250,6 +297,7 @@ class FakeCloud:
         if len(m["members"]) >= m["capacity"]:
             return False, "人數已滿"
         m["members"].append(self.user_id)
+        self._notify(m["host"], self.user_id, "meet_join", meetup=meetup_id)
         if invited:
             self.invites[(meetup_id, self.user_id)] = "accepted"
         return True, ""
@@ -314,6 +362,11 @@ class FakeCloud:
     def _make_friends(self, a, b):
         self.friends.add(frozenset((a, b)))
         self.friend_reqs -= {(a, b), (b, a)}
+        me = self.user_id                                    # 觸發器：通知另一個人「加你為好友」
+        other = b if a == me else a
+        self._notify(other, me, "friend_added")
+        self.notifs = [n for n in self.notifs if not (n["kind"] == "friend_request" and n["user"] == me
+                                                      and n["actor"] == other)]
 
     async def my_friend_code(self):
         self._profile()
@@ -347,6 +400,7 @@ class FakeCloud:
             self._make_friends(me, user_id)
             return True, "已成為好友"
         self.friend_reqs.add((me, user_id))
+        self._notify(user_id, me, "friend_request")
         return True, "已送出邀請"
 
     async def friend_requests(self):
@@ -391,6 +445,7 @@ class FakeCloud:
                     or u in m["members"]:
                 continue
             self.invites[(meetup_id, u)] = "invited"
+            self._notify(u, self.user_id, "meet_invite", meetup=meetup_id)
             n += 1
         return n
 

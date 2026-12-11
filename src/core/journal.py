@@ -25,6 +25,8 @@ class MealEntry:
     tags: list = field(default_factory=list)    # 例如 ["一人食", "深夜"]
     price: int = 0                  # 這一餐大約花多少（0 = 沒填）
     party: int = 0                  # 幾個人吃（0 = 沒填）
+    post_id: int = 0                # 分享到校園動態那篇的編號（0 = 沒分享，或是舊版分享的）
+    photo_paths: list = field(default_factory=list)   # 那篇在雲端的照片路徑（照片沒改就不必重傳）
     id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
 
     @property

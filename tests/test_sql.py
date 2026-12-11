@@ -232,3 +232,51 @@ def test_profiles_visibility_and_similarity(db):
 
     as_user(a, "select set_profile_visibility('private');")                  # 改成只有自己
     assert "不公開" in as_user(b, f"select profile_of('{a}')->>'reason';")
+
+
+def test_notifications_and_edit_shared_post(db):
+    """同感、加好友、飯局邀請、有人加入飯局都會通知對方；自己分享的食記可以修改。"""
+    an, yu, mo = new_user("安安"), new_user("小魚"), new_user("阿莫")
+    pid = as_user(an, "select share_post('osm1', '賢夫美食', '公館', '酥餅很香', '{一人食}', '', '{}', 60, 8);")
+    assert as_user(an, "select unread_notifications();") == "0"
+
+    # 同感 → 發文的人收到通知；取消同感 → 那則還沒讀的通知一起拿掉；自己按自己不通知
+    as_user(yu, f"select toggle_cheer({pid});")
+    assert as_user(an, "select unread_notifications();") == "1"
+    assert as_user(an, "select kind, actor_name, restaurant_name, unread from my_notifications(10);") == "cheer|小魚|賢夫美食|t"
+    as_user(yu, f"select toggle_cheer({pid});")
+    assert as_user(an, "select unread_notifications();") == "0"
+    as_user(yu, f"select toggle_cheer({pid});")
+    as_user(yu, f"select toggle_cheer({pid});")
+    as_user(yu, f"select toggle_cheer({pid});")                     # 反覆按也只留一則
+    as_user(an, f"select toggle_cheer({pid});")
+    assert as_user(an, "select count(*) from my_notifications(10);") == "1"
+
+    # 好友連結：被加的人收到「加你為好友」
+    code = as_user(an, "select my_friend_code();")
+    as_user(mo, f"select add_friend_by_code('{code}');")
+    assert as_user(an, "select actor_name from my_notifications(10) where kind = 'friend_added';") == "阿莫"
+
+    # 點名邀請 → 被邀請的人收到；接受後主揪收到「加入了你的飯局」
+    mid = as_user(an, "select create_meetup('osm1', '賢夫美食', '公館', now() + interval '1 day', 4, '', false, false, true);")
+    as_user(an, f"select invite_friends({mid}, array['{mo}']::uuid[]);")
+    assert as_user(mo, f"select kind, actor_name, restaurant_name from my_notifications(10) where meetup_id = {mid};") \
+        == "meet_invite|安安|賢夫美食"
+    as_user(mo, f"select respond_invite({mid}, true);")
+    assert as_user(an, f"select actor_name from my_notifications(10) where kind = 'meet_join' and meetup_id = {mid};") == "阿莫"
+
+    # 看過 → 標成已讀；別人看不到我的通知
+    assert int(as_user(an, "select unread_notifications();")) >= 3
+    as_user(an, "select mark_notifications_read();")
+    assert as_user(an, "select unread_notifications();") == "0"
+    assert as_user(yu, "select count(*) from my_notifications(10);") == "0"
+    with pytest.raises(RuntimeError):
+        as_user(an, "select * from notifications;")
+
+    # 修改分享過的食記：只有本人能改，動態上看到的是新內容，同感留著
+    assert as_user(yu, f"select update_post({pid}, 'osm1', '賢夫美食', '公館', '偷改', '{{}}');") == "f"
+    assert as_user(an, f"select update_post({pid}, 'osm1', '賢夫美食', '公館', '蘿蔔絲餅更好吃', '{{一人食,期中救星}}', '', '{{}}', 70, 8);") == "t"
+    out = as_user(yu, f"select restaurant_name, note, array_to_string(tags, ','), cheered from feed(50) where ref_id = {pid} and verb = 'post';")
+    assert out == "賢夫美食|蘿蔔絲餅更好吃|一人食,期中救星|t"
+    with pytest.raises(RuntimeError):                               # 不能偷放別人的照片路徑
+        as_user(an, f"select update_post({pid}, 'osm1', '賢夫美食', '公館', 'x', '{{}}', '{yu}/a.jpg');")
